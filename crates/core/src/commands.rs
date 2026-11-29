@@ -10,6 +10,11 @@ use crate::music::MusicSource;
 use crate::track::{extract_video_id, fmt_time, Track};
 use crate::twitch::ChatMessage;
 
+/// «@бот іди нахуй» і подібне (іді/иди/йди/пішов…, «на хуй», «нахер»).
+static INSULT: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+    regex::Regex::new(r"(?i)(?:\b(?:[іиi]д[іиi]|йди|пішов|пiшов|пошел|пошёл|вали)\b.{0,15}?на\s*(?:хуй|хер|х\*й|хyй))|(?:на\s*(?:хуй|хер)\s*(?:[іиi]д[іиi]|йди)\b)").unwrap()
+});
+
 /// Надіслати в чат: (текст, на яке повідомлення відповісти).
 pub type Say = Arc<dyn Fn(String, Option<String>) -> BoxFut<'static, ()> + Send + Sync>;
 
@@ -46,13 +51,17 @@ pub struct Commands {
     pub music: Arc<MusicSource>,
     say: Say,
     table: RwLock<HashMap<String, String>>,
+    /// Логін акаунта бота в Twitch — щоб упізнати «@бот …».
+    bot_login: RwLock<String>,
+    /// Коли кому востаннє відповідали на «іди нахуй» — щоб не перетворити чат на перепалку.
+    insult_at: std::sync::Mutex<HashMap<String, std::time::Instant>>,
 }
 
 const KEYS: &[&str] = &["request", "now", "skip", "queue", "wrong", "volume", "seek", "pause", "play", "ban", "ban_artist", "help"];
 
 impl Commands {
     pub fn new(cfg: Arc<RwLock<Config>>, jb: Arc<Jukebox>, music: Arc<MusicSource>, say: Say) -> Arc<Self> {
-        let me = Arc::new(Self { cfg, jb, music, say, table: RwLock::new(HashMap::new()) });
+        let me = Arc::new(Self { cfg, jb, music, say, table: RwLock::new(HashMap::new()), bot_login: RwLock::new(String::new()), insult_at: Default::default() });
         me.rebuild();
         me
     }
@@ -93,9 +102,42 @@ impl Commands {
         self.reply(m, text).await;
     }
 
+    pub fn set_bot_login(&self, login: &str) {
+        let l = login.trim().trim_start_matches('@').to_lowercase();
+        if *self.bot_login.read().unwrap() != l {
+            *self.bot_login.write().unwrap() = l;
+        }
+    }
+
+    /// «@pipabobik_bot іди нахуй» → «сам іди» (текст змінюється в застосунку).
+    pub fn is_insult(&self, m: &ChatMessage) -> bool {
+        let bot = self.bot_login.read().unwrap().clone();
+        if bot.is_empty() || m.login.eq_ignore_ascii_case(&bot) {
+            return false;
+        }
+        let low = m.text.to_lowercase();
+        low.contains(&format!("@{bot}")) && INSULT.is_match(&low)
+    }
+
+    async fn on_mention(&self, m: &ChatMessage) {
+        if !self.is_insult(m) {
+            return;
+        }
+        {
+            let mut at = self.insult_at.lock().unwrap();
+            let now = std::time::Instant::now();
+            if at.get(&m.user_id).is_some_and(|t| now.duration_since(*t).as_secs() < 30) {
+                return;
+            }
+            at.insert(m.user_id.clone(), now);
+        }
+        tracing::info!("{} посилає бота — відповідаю", m.login);
+        self.reply_msg(m, "insult", vec![]).await;
+    }
+
     pub async fn handle(&self, m: ChatMessage) {
         if !m.text.starts_with('!') {
-            return;
+            return self.on_mention(&m).await;
         }
         let mut parts = m.text.splitn(2, char::is_whitespace);
         let name = parts.next().unwrap_or("").to_lowercase();
@@ -402,5 +444,21 @@ mod tests {
         assert_eq!(parse_seek("1:2:3:4", 0.0), None);
         assert_eq!(minutes(30), "менш ніж хвилину");
         assert_eq!(minutes(150), "~3 хв");
+    }
+}
+
+#[cfg(test)]
+mod insult_tests {
+    use super::*;
+
+    #[test]
+    fn recognises_insults_only_with_bot_mention() {
+        let re = &*INSULT;
+        for t in ["іді нахуй", "іди нахуй", "иди на хуй", "йди нахуй", "ІДІ НАХУЙ", "пішов ти нахуй", "нахуй іди", "иди нахер"] {
+            assert!(re.is_match(&t.to_lowercase()), "{t}");
+        }
+        for t in ["ідеальний трек", "нахуя це", "іди сюди", "!трек нахуй"] {
+            assert!(!re.is_match(&t.to_lowercase()), "{t}");
+        }
     }
 }

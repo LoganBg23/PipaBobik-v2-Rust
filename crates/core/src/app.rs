@@ -481,8 +481,12 @@ impl Bot {
             }))
         };
         let commands = self.commands.clone();
+        let auth = self.auth.clone();
         let handler: crate::twitch::Handler = Arc::new(move |m| {
             let c = commands.clone();
+            if let Some(l) = auth.login() {
+                c.set_bot_login(&l); // щоб упізнавати «@бот …»
+            }
             tokio::spawn(async move { c.handle(m).await });
         });
         let mut tasks = vec![
