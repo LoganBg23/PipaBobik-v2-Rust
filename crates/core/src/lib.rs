@@ -14,6 +14,7 @@ pub mod playlists;
 pub mod proc;
 pub mod rufilter;
 pub mod rulists;
+pub mod scenes;
 pub mod server;
 pub mod system;
 pub mod track;

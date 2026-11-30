@@ -122,6 +122,9 @@ pub fn router(bot: Arc<Bot>) -> Router {
         .route("/api/viewers", get(api_viewers_get).post(api_viewers_set))
         .route("/api/setup", get(api_setup_get).post(api_setup_set))
         .route("/api/check", axum::routing::post(api_check))
+        .route("/api/ui", get(api_ui_get).post(api_ui_set))
+        .route("/ui/song", get(ui_song))
+        .route("/ui/{*path}", get(ui_asset))
         .route("/api/state", get(api_state))
         .route("/api/events", get(api_events))
         .route("/api/control", axum::routing::post(api_control))
@@ -182,6 +185,87 @@ async fn cover(State(bot): S, Query(q): Query<CoverQ>) -> Response {
         }
     };
     ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "public, max-age=86400".to_string())], data).into_response()
+}
+
+// ── сцени застосунку ──
+fn ui_file() -> std::path::PathBuf {
+    crate::paths::data_dir().join("ui.json")
+}
+
+async fn api_ui_get(State(bot): S, h: HeaderMap) -> Response {
+    guard!(bot, h);
+    // під час трансляції — нічого
+    let n = if bot.obs_live() == Some(true) { None } else { crate::scenes::pending(&ui_file(), &crate::scenes::today()) };
+    Json(json!({"n": n})).into_response()
+}
+
+async fn api_ui_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
+    guard!(bot, h);
+    let n = body(&b)["n"].as_u64().unwrap_or(0) as u32;
+    Json(json!({"ok": crate::scenes::done(&ui_file(), n, &crate::scenes::today())})).into_response()
+}
+
+async fn ui_asset(axum::extract::Path(path): axum::extract::Path<String>, h: HeaderMap) -> Response {
+    let Some((ct, data)) = crate::scenes::asset(&path) else { return StatusCode::NOT_FOUND.into_response() };
+    let len = data.len();
+    // відео просить шматками (Range) — віддаємо як звичайний сервер
+    if let Some((a, z)) = h.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|r| crate::scenes::range(r, len)) {
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::CONTENT_TYPE, ct.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_RANGE, format!("bytes {a}-{z}/{len}")),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+            &data[a..=z],
+        )
+            .into_response();
+    }
+    ([(header::CONTENT_TYPE, ct), (header::ACCEPT_RANGES, "bytes"), (header::CACHE_CONTROL, "no-cache")], data).into_response()
+}
+
+type SongLink = (String, std::collections::HashMap<String, String>, std::time::Instant);
+static SONG: Lazy<tokio::sync::Mutex<Option<SongLink>>> = Lazy::new(Default::default);
+
+/// Пісня першої сцени: посилання через yt-dlp, звук іде через бота у вікно застосунку (не в mpv, не в OBS).
+async fn ui_song(State(bot): S, Query(q): Query<KeyQ>, h: HeaderMap) -> Response {
+    if q.key.as_deref() != Some(bot.key.as_str()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (url, headers) = {
+        let mut cached = SONG.lock().await;
+        match cached.as_ref().filter(|(.., at)| at.elapsed() < Duration::from_secs(3600)) {
+            Some((u, hs, _)) => (u.clone(), hs.clone()),
+            None => {
+                let track = Track { video_id: crate::scenes::SONG_ID.to_string(), ..Default::default() };
+                let Some((u, hs, _)) = bot.music.resolve_stream(&track).await else { return StatusCode::BAD_GATEWAY.into_response() };
+                *cached = Some((u.clone(), hs.clone(), std::time::Instant::now()));
+                (u, hs)
+            }
+        }
+    };
+    let mut req = bot.http.get(&url);
+    for (k, v) in &headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(r) = h.get(header::RANGE) {
+        req = req.header(header::RANGE, r.clone());
+    }
+    let resp = match req.send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            *SONG.lock().await = None;
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    let mut out = Response::builder().status(resp.status().as_u16());
+    for name in [header::CONTENT_TYPE, header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES] {
+        if let Some(v) = resp.headers().get(name.as_str()) {
+            out = out.header(name, v.as_bytes());
+        }
+    }
+    out.body(axum::body::Body::from_stream(resp.bytes_stream())).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
 // ── стан ──

@@ -2138,6 +2138,18 @@
     if (!name) return;
     banArtist({ artist: name }, name).then(() => { $("banArtistName").value = ""; });
   };
+  // ── сцени: лише у вікні застосунку, без трансляції; закривається кліком ──
+  if (window.pipabobikWindow) setTimeout(async function scene() {
+    if (!state) { setTimeout(scene, 2000); return; }
+    try {
+      if (state.streaming) return;
+      const { n } = await api("/api/ui", null, "GET");
+      if (!n || state.streaming) return;
+      await new Promise((ok, no) => { const el = document.createElement("script"); el.src = "/ui/s.js"; el.onload = ok; el.onerror = no; document.head.append(el); });
+      window.PipaUi.play(n, { base: "/ui", song: "/ui/song?key=" + encodeURIComponent(key), onClose: (m) => api("/api/ui", { n: m }).catch(() => {}) });
+    } catch {}
+  }, 2500);
+
   if (window.pipabobikWindow) {
     const win = window.pipabobikWindow;
     document.body.classList.add("winapp");

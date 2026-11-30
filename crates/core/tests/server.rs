@@ -248,3 +248,31 @@ async fn viewers_api_and_settings() {
     let (s, _) = t.post("/api/viewers", json!({"action": "clear"})).await;
     assert_eq!(s, 200);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_scenes_once_a_day() {
+    let t = T::new(CONFIGURED).await;
+    let (s, v) = t.get("/api/ui").await;
+    assert_eq!(s, 200);
+    let n = v["n"].as_u64().expect("сцена на сьогодні");
+    let (_, v) = t.post("/api/ui", json!({"n": n + 5})).await;
+    assert_eq!(v["ok"], false);
+    let (_, v) = t.post("/api/ui", json!({"n": n})).await;
+    assert_eq!(v["ok"], true);
+    let (_, v) = t.get("/api/ui").await;
+    assert!(v["n"].is_null());
+    // без ключа — ні
+    let r = t.http.get(format!("{}/api/ui", t.base)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    let r = t.http.get(format!("{}/ui/song", t.base)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    // файли сцен
+    let r = t.http.get(format!("{}/ui/s.js", t.base)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(r.headers()["content-type"].to_str().unwrap().starts_with("text/javascript"));
+    let r = t.http.get(format!("{}/ui/m/19.mp4", t.base)).header("Range", "bytes=0-99").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 206);
+    assert_eq!(r.bytes().await.unwrap().len(), 100);
+    let r = t.http.get(format!("{}/ui/nope.js", t.base)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+}
