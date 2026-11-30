@@ -34,7 +34,10 @@ pub fn defaults() -> Value {
             "play": ["!грай", "!play"],
             "ban": ["!бантрек"],
             "ban_artist": ["!банвиконавця", "!banartist"],
-            "help": ["!музика", "!pipabobik"]
+            "help": ["!музика", "!pipabobik"],
+            "fav": ["!улюблене", "!fav"],
+            "favs": ["!улюблені", "!favs"],
+            "advice": ["!порада", "!advice"]
         },
         "permissions": Value::Object(default_permissions(None)),
         "limits": default_limits(),
@@ -42,6 +45,7 @@ pub fn defaults() -> Value {
         "server": {"port": 17777},
         "help": {"text": DEFAULT_HELP, "hidden": []},
         "widget": {"pink": false, "opacity": 80},
+        "viewers": {"enabled": true},
         "update": {"auto_check": true}
     })
 }

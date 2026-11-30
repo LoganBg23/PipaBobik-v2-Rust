@@ -119,6 +119,7 @@ pub fn router(bot: Arc<Bot>) -> Router {
         .route("/api/playlists", get(api_playlists_get).post(api_playlists_set))
         .route("/api/access", get(api_access_get).post(api_access_set))
         .route("/api/messages", get(api_messages_get).post(api_messages_set))
+        .route("/api/viewers", get(api_viewers_get).post(api_viewers_set))
         .route("/api/setup", get(api_setup_get).post(api_setup_set))
         .route("/api/check", axum::routing::post(api_check))
         .route("/api/state", get(api_state))
@@ -445,6 +446,7 @@ const SETTINGS: &[(&str, &[(&str, Ty)])] = &[
     ("google", &[("fallback_playlist", Ty::Str), ("fallback_shuffle", Ty::Bool)]),
     ("twitch", &[("helpers", Ty::List)]),
     ("widget", &[("pink", Ty::Bool), ("opacity", Ty::Int)]),
+    ("viewers", &[("enabled", Ty::Bool)]),
 ];
 
 async fn api_settings_get(State(bot): S, h: HeaderMap) -> Response {
@@ -787,6 +789,34 @@ fn access_payload_full(bot: &Bot) -> Value {
     let mut v = access_payload(bot);
     v["help"]["preview"] = json!(bot.commands.help_preview());
     v
+}
+
+// ── глядачі: улюблені, смак ──
+fn viewers_payload(bot: &Bot) -> Value {
+    let mut v = bot.commands.viewers.summary(50);
+    v["enabled"] = json!(bot.commands.viewers_on());
+    v["fav_after"] = json!(crate::viewers::FAV_AFTER);
+    v
+}
+
+async fn api_viewers_get(State(bot): S, h: HeaderMap) -> Response {
+    guard!(bot, h);
+    Json(viewers_payload(&bot)).into_response()
+}
+
+/// {"action": "delete", "id": "…"} — забути глядача; {"action": "clear"} — забути всіх.
+async fn api_viewers_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
+    guard!(bot, h);
+    let d = body(&b);
+    match d["action"].as_str().unwrap_or("") {
+        "delete" => {
+            bot.commands.viewers.delete(as_str(&d["id"]).as_str());
+        }
+        "clear" => bot.commands.viewers.clear(),
+        _ => return err(StatusCode::BAD_REQUEST, "unknown action"),
+    }
+    bot.commands.viewers.save_if_dirty();
+    Json(viewers_payload(&bot)).into_response()
 }
 
 // ── тексти повідомлень у чат ──

@@ -73,6 +73,42 @@ fn page_type(run: &Value) -> &str {
         .unwrap_or("")
 }
 
+/// «Радіо» YouTube Music (відповідь `next` з плейлистом RDAMVM…) → схожі треки, по порядку близькості.
+pub fn parse_radio(data: &Value) -> Vec<Track> {
+    fn walk<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(r) = m.get("playlistPanelVideoRenderer") {
+                    out.push(r);
+                }
+                m.values().for_each(|x| walk(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(data, &mut found);
+    let mut seen = std::collections::HashSet::new();
+    found
+        .into_iter()
+        .filter_map(|r| {
+            let id = r["videoId"].as_str()?.to_string();
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            let title = runs_text(&r["title"]);
+            // «Виконавець • Альбом • 2019» — беремо до першої крапки
+            let byline = runs_text(&r["longBylineText"]);
+            let byline = if byline.is_empty() { runs_text(&r["shortBylineText"]) } else { byline };
+            let artist = byline.split(" • ").next().unwrap_or("").trim().to_string();
+            let duration = parse_duration(&runs_text(&r["lengthText"]));
+            let cover = best_cover(r["thumbnail"].get("thumbnails"), &id);
+            (!title.is_empty()).then(|| Track { video_id: id, title, artist, duration, cover, ..Default::default() })
+        })
+        .collect()
+}
+
 /// Знайдений плейлист (для теми фонової музики).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct FoundPlaylist {
@@ -723,6 +759,17 @@ impl MusicSource {
         found
     }
 
+    /// Схожі треки до заданого — «радіо» YouTube Music (жанр і звучання підбирає YouTube).
+    pub async fn radio(&self, video_id: &str) -> Vec<Track> {
+        match self.innertube("next", json!({"videoId": video_id, "playlistId": format!("RDAMVM{video_id}"), "isAudioOnly": true}), false).await {
+            Ok(v) => parse_radio(&v).into_iter().filter(|t| t.video_id != video_id).collect(),
+            Err(e) => {
+                tracing::warn!("Радіо YouTube Music для {video_id} не вдалося: {e}");
+                Vec::new()
+            }
+        }
+    }
+
     /// Плейлисти на тему («Різдвяні», «лоуфай»): спершу добірки YouTube Music, потім плейлисти людей,
     /// а якщо YouTube Music нічого не дав — пошук плейлистів YouTube через yt-dlp.
     pub async fn search_playlists(&self, query: &str) -> Vec<FoundPlaylist> {
@@ -958,6 +1005,23 @@ pub async fn download(http: &reqwest::Client, url: &str, dest: &Path) -> Result<
 #[cfg(test)]
 mod playlist_search_tests {
     use super::*;
+
+    #[test]
+    fn parses_radio_tracks() {
+        let item = |id: &str, title: &str, by: &str, len: &str| json!({"playlistPanelVideoRenderer": {
+            "videoId": id, "title": {"runs": [{"text": title}]},
+            "longBylineText": {"runs": [{"text": by}, {"text": " • "}, {"text": "Альбом"}, {"text": " • "}, {"text": "2019"}]},
+            "lengthText": {"runs": [{"text": len}]},
+            "thumbnail": {"thumbnails": [{"url": "https://lh3.googleusercontent.com/x=w60-h60", "width": 60, "height": 60}]}}});
+        let data = json!({"contents": {"singleColumnMusicWatchNextResultsRenderer": {"tabbedRenderer": {"watchNextTabbedResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"musicQueueRenderer": {"content": {"playlistPanelRenderer": {"contents": [
+            item("seed0000000", "Шум", "Go_A", "3:01"), item("aaaaaaaaaaa", "Плакала", "KAZKA", "3:20"), item("aaaaaaaaaaa", "дубль", "x", "1:00"), item("bbbbbbbbbbb", "Обійми", "Океан Ельзи", "4:02")
+        ]}}}}}}]}}}}});
+        let got = parse_radio(&data);
+        assert_eq!(got.iter().map(|t| t.video_id.as_str()).collect::<Vec<_>>(), vec!["seed0000000", "aaaaaaaaaaa", "bbbbbbbbbbb"]);
+        assert_eq!(got[1].artist, "KAZKA");
+        assert_eq!(got[1].duration, 200);
+        assert_eq!(got[2].title, "Обійми");
+    }
 
     #[test]
     fn parses_playlist_results_and_skips_songs() {

@@ -99,7 +99,7 @@ async fn api_matches_v1() {
     // команди й ролі
     let (s, acc) = t.get("/api/access").await;
     assert_eq!(s, 200);
-    assert_eq!(acc["commands"].as_array().unwrap().len(), 12);
+    assert_eq!(acc["commands"].as_array().unwrap().len(), 15); // + улюблене, мої улюблені, порада
     assert_eq!(acc["limits"]["all"]["cooldown"], 45);
     let (s, e) = t.post("/api/access", json!({"commands": {"now": {"names": ["!скіп"]}}})).await;
     assert_eq!(s, 400);
@@ -227,4 +227,24 @@ async fn rollback_pin_and_unknown_version() {
     // невідома версія — зрозуміла помилка
     let (s, _) = t.post("/api/update", json!({"action": "install_version", "version": "1.0.0"})).await;
     assert_eq!(s, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn viewers_api_and_settings() {
+    let t = T::new(CONFIGURED).await;
+    let (s, v) = t.get("/api/viewers").await;
+    assert_eq!(s, 200);
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["fav_after"], 2);
+    let (_, v) = t.get("/api/access").await;
+    let keys: Vec<&str> = v["commands"].as_array().unwrap().iter().filter_map(|c| c["key"].as_str()).collect();
+    assert!(keys.contains(&"fav") && keys.contains(&"favs") && keys.contains(&"advice"));
+    let advice = v["commands"].as_array().unwrap().iter().find(|c| c["key"] == "advice").unwrap();
+    assert_eq!(advice["names"][0], "!порада");
+    let (s, _) = t.post("/api/settings", json!({"viewers": {"enabled": false}})).await;
+    assert_eq!(s, 200);
+    let (_, v) = t.get("/api/viewers").await;
+    assert_eq!(v["enabled"], false);
+    let (s, _) = t.post("/api/viewers", json!({"action": "clear"})).await;
+    assert_eq!(s, 200);
 }

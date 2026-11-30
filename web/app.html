@@ -383,6 +383,16 @@
   .vb.bad { background: rgba(255, 143, 168, .16); color: var(--bad); }
   .ver .btn { margin-top: 2px; }
 
+  .pl .nm small.meta2, .pl .nm small.favs, .pl .nm small.note { display: block; margin-left: 0; }
+  /* глядачі */
+  .vhelp { font-size: 13px; color: var(--soft); line-height: 1.6; }
+  .vhelp code { font: inherit; font-weight: 600; color: var(--blush); }
+  .viewer { align-items: flex-start; padding: 10px 6px 10px 12px; }
+  .viewer .nm { white-space: normal; }
+  .viewer .meta2 { display: block; font-size: 12px; font-weight: 400; color: var(--muted); }
+  .viewer .favs { display: block; font-size: 12px; font-weight: 400; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .topn { width: 22px; flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+
   /* тексти повідомлень */
   .msg .mh { display: flex; align-items: baseline; gap: 8px; }
   .msg .mh .lb { flex: 1; min-width: 0; }
@@ -576,6 +586,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 3a9 9 0 109 9M12 7v5l3 2"/></svg>
           <span><span class="lb">Ліміти замовлень</span><small id="hintLimits">тривалість, кількість, пауза, розмір черги</small></span>
           <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2l4 4-4 4"/></svg></button>
+        <button class="set ico" data-go="pg-viewers" data-k="глядачі улюблені порада смак статистика топ">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 20s-7-4.3-8.7-8.6C2.2 8.3 4.2 5 7.4 5c1.9 0 3.4 1 4.6 2.7C13.2 6 14.7 5 16.6 5c3.2 0 5.2 3.3 4.1 6.4C19 15.7 12 20 12 20z"/></svg>
+          <span><span class="lb">Глядачі й улюблені</span><small id="hintViewers">улюблені треки глядачів, «!порада» за смаком</small></span>
+          <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2l4 4-4 4"/></svg></button>
         <button class="set ico" data-go="pg-helpers" data-k="помічники нік">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 11a3.5 3.5 0 100-7 3.5 3.5 0 000 7zM2.5 20c.7-3.6 3.3-5.5 6.5-5.5s5.8 1.9 6.5 5.5M16 8h5M18.5 5.5v5"/></svg>
           <span><span class="lb">Помічники</span><small id="hintHelpers">люди без модерки з окремими правами</small></span>
@@ -664,6 +678,25 @@
         <div class="set"><label for="max_queue"><span class="lb">Розмір черги</span><small>для всіх разом</small></label>
           <span class="num"><input type="number" id="max_queue" min="1" max="200"></span></div>
       </div>
+    </div></div>
+  </section>
+
+  <!-- ── глядачі й улюблені ── -->
+  <section class="screen" id="pg-viewers" hidden data-parent="scr-settings">
+    <div class="bar2"><button class="ib" data-back aria-label="Назад до налаштувань"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M10 3L5 8l5 5"/></svg></button><h1>Глядачі й улюблені</h1></div>
+    <div class="scroll"><div class="pad">
+      <div class="card">
+        <div class="set"><label for="viewers_on"><span class="lb">Улюблені й поради</span><small>бот запам'ятовує, що кожен глядач замовляв і дослухав</small></label>
+          <span class="switch"><input type="checkbox" id="viewers_on" data-key="viewers.enabled"><span></span></span></div>
+        <div class="set col"><span class="lb">Як це працює в чаті</span>
+          <div class="vhelp" id="vHelp"></div></div>
+      </div>
+      <div class="gtitle">Топ каналу</div>
+      <ul class="pls" id="vTop"><li class="empty">Завантажую…</li></ul>
+      <div class="gtitle" id="vTitle">Глядачі</div>
+      <ul class="pls" id="vList"></ul>
+      <div class="foot"><div class="row2"><button class="btn danger" id="vClear">Забути всіх глядачів</button></div>
+        <p>Дані — лише на цьому комп'ютері, у data\viewers.json</p></div>
     </div></div>
   </section>
 
@@ -1037,6 +1070,7 @@
     if (id === "pg-accounts") renderAccounts();
     if (id === "pg-chat") loadMessages();
     if (id === "pg-update") loadVersions();
+    if (id === "pg-viewers") loadViewers();
     widgetPreview(id === "pg-obs");
     const f = $(id).querySelector("[data-back]") || $("q");
     if (id !== "scr-main" && f) f.focus({ preventScroll: true });
@@ -1621,6 +1655,43 @@
       if (el.id === "widget_pink" || el.id === "wTransp") widgetPreview(true);
     });
   });
+
+  // ── глядачі й улюблені ──
+  let viewers = null;
+  async function loadViewers() {
+    try { viewers = await api("/api/viewers", null, "GET"); } catch { return; }
+    renderViewers();
+  }
+  const ago = (ts) => { const d = (Date.now() / 1000 - ts) / 86400; return d < 1 ? "сьогодні" : d < 2 ? "вчора" : `${Math.round(d)} дн. тому`; };
+  function renderViewers() {
+    if (!viewers) return;
+    const c = (k) => acc ? (acc.commands.find((x) => x.key === k) || { names: ["!" + k] }).names[0] : { fav: "!улюблене", favs: "!улюблені", advice: "!порада", request: "!трек" }[k];
+    $("vHelp").innerHTML = `<code>${esc(c("fav"))}</code> — додати в улюблені трек, що грає<br>`
+      + `<code>${esc(c("request"))} улюблений</code> — замовити випадковий з улюблених<br>`
+      + `<code>${esc(c("favs"))}</code> — показати свої улюблені<br>`
+      + `<code>${esc(c("advice"))}</code> — порада, схожа на смак; замовити: <code>${esc(c("request"))} порада</code><br>`
+      + `Замовлений трек, дослуханий ${viewers.fav_after} рази, стає улюбленим сам.`;
+    $("vTop").innerHTML = viewers.top.length ? viewers.top.map((t, i) => `<li class="pl"><span class="topn">${i + 1}</span><span class="nm" title="${esc(t.label)}">${esc(t.label)}</span></li>`).join("")
+      : `<li class="empty">Ще порожньо — топ з'явиться, коли глядачі замовлятимуть і дослуховуватимуть треки.</li>`;
+    $("vTitle").textContent = viewers.total ? `Глядачі · ${viewers.total}` : "Глядачі";
+    $("vList").innerHTML = viewers.viewers.length ? viewers.viewers.map((v) => `<li class="pl viewer"><span class="nm"><b>@${esc(v.name || v.login)}</b>
+        <small class="meta2">${v.tracks} трек. · дослухано ${v.played} · улюблених ${v.favorites} · ${ago(v.last)}</small>
+        ${v.top.length ? `<small class="favs" title="${esc(v.top.join(" · "))}">💖 ${esc(v.top.join(" · "))}</small>` : ""}</span>
+        <button type="button" class="sq" data-vdel="${esc(v.id)}" data-name="${esc(v.name || v.login)}" title="Забути цього глядача" aria-label="Забути @${esc(v.name || v.login)}">${xIcon}</button></li>`).join("")
+      : `<li class="empty">Поки нікого. Глядачі з'являться тут після першого замовлення.</li>`;
+    $("hintViewers").textContent = viewers.enabled ? (viewers.total ? `глядачів: ${viewers.total} · «!порада» за смаком` : "улюблені треки глядачів, «!порада» за смаком") : "вимкнено";
+  }
+  $("vList").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-vdel]");
+    if (!b || !await ask(`Забути @${b.dataset.name}?`, "Його замовлення й улюблені зникнуть. Бот почне запам'ятовувати заново з наступного замовлення.", "Забути", true)) return;
+    try { viewers = await api("/api/viewers", { action: "delete", id: b.dataset.vdel }); toast("Забуто"); } catch {}
+    renderViewers();
+  });
+  $("vClear").onclick = async () => {
+    if (!await ask("Забути всіх глядачів?", "Усі замовлення, улюблені й топ каналу зникнуть. Скасувати це не можна.", "Забути всіх", true)) return;
+    try { viewers = await api("/api/viewers", { action: "clear" }); toast("Усіх забуто"); } catch {}
+    renderViewers();
+  };
 
   // ── тексти повідомлень у чат ──
   let msgs = null;

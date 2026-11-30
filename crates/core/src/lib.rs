@@ -20,6 +20,7 @@ pub mod track;
 pub mod twitch;
 pub mod uninstall;
 pub mod updater;
+pub mod viewers;
 
 pub type Http = reqwest::Client;
 

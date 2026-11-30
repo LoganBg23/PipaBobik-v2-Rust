@@ -206,6 +206,17 @@ impl Bot {
             Box::pin(async move { c.say(&text, None).await })
         });
         *self.jukebox.say.lock().unwrap() = Some(say);
+        // замовлений трек дограв — запам'ятовуємо глядачу; став улюбленим — кажемо йому
+        let me = Arc::downgrade(self);
+        *self.jukebox.on_played.lock().unwrap() = Some(Arc::new(move |t: Track| {
+            let Some(b) = me.upgrade() else { return };
+            if !b.commands.viewers_on() || !b.commands.viewers.played(&t) {
+                return;
+            }
+            let text = crate::messages::render(&b.cfg.read().unwrap(), "fav_auto", &[("нік", t.requested_by.clone()), ("трек", t.label())]);
+            let c = b.chat.clone();
+            tokio::spawn(async move { c.say(&text, None).await });
+        }));
         // нова помилка — застосунок одразу показує її на вкладці «Помилки»
         let jb = Arc::downgrade(&self.jukebox);
         ERRORS.set_on_change(move || {
@@ -505,6 +516,17 @@ impl Bot {
             tokio::spawn(self.clone().validate_loop()),
             tokio::spawn(self.clone().watch_obs()),
             tokio::spawn(self.clone().cpu_report()),
+            {
+                // пам'ять глядачів — на диск раз на хвилину, лише якщо щось змінилось
+                let v = self.commands.viewers.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        let v = v.clone();
+                        let _ = tokio::task::spawn_blocking(move || v.save_if_dirty()).await;
+                    }
+                })
+            },
         ];
         // музика вмикається сама ЛИШЕ коли йде трансляція (--live від скрипта OBS).
         // Без трансляції — тільки вручну: перемикач «Музика» в застосунку (тестовий режим).
@@ -529,6 +551,7 @@ impl Bot {
         // спершу зупиняємо відтворення: поточний трек повертається на початок черги
         self.jukebox.deactivate().await;
         self.jukebox.save();
+        self.commands.viewers.save_if_dirty();
         for t in &tasks {
             t.abort();
         }

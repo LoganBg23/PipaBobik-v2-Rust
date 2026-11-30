@@ -55,13 +55,24 @@ pub struct Commands {
     bot_login: RwLock<String>,
     /// Коли кому востаннє відповідали на «іди нахуй» — щоб не перетворити чат на перепалку.
     insult_at: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// Що замовляли й дослуховували глядачі, улюблені, смак.
+    pub viewers: Arc<crate::viewers::Viewers>,
+    advice_at: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    radio_cache: std::sync::Mutex<HashMap<String, (f64, Vec<Track>)>>,
 }
 
-const KEYS: &[&str] = &["request", "now", "skip", "queue", "wrong", "volume", "seek", "pause", "play", "ban", "ban_artist", "help"];
+const KEYS: &[&str] = &["request", "now", "skip", "queue", "wrong", "volume", "seek", "pause", "play", "ban", "ban_artist", "help", "fav", "favs", "advice"];
+/// «!трек улюблений», «!трек порада» — замовити з улюблених чи пораду.
+const FAV_WORDS: &[&str] = &["улюблений", "улюблене", "улюблені", "улюблену", "fav", "favorite"];
+const ADVICE_WORDS: &[&str] = &["порада", "пораду", "advice"];
+/// Пауза між порадами для одного глядача, секунд.
+const ADVICE_COOLDOWN: u64 = 20;
+/// Скільки зберігати «радіо» для треку, секунд.
+const RADIO_TTL: f64 = 1800.0;
 
 impl Commands {
     pub fn new(cfg: Arc<RwLock<Config>>, jb: Arc<Jukebox>, music: Arc<MusicSource>, say: Say) -> Arc<Self> {
-        let me = Arc::new(Self { cfg, jb, music, say, table: RwLock::new(HashMap::new()), bot_login: RwLock::new(String::new()), insult_at: Default::default() });
+        let me = Arc::new(Self { cfg, jb, music, say, table: RwLock::new(HashMap::new()), bot_login: RwLock::new(String::new()), insult_at: Default::default(), viewers: Arc::new(crate::viewers::Viewers::load(&crate::paths::data_dir())), advice_at: Default::default(), radio_cache: Default::default() });
         me.rebuild();
         me
     }
@@ -160,6 +171,9 @@ impl Commands {
             "ban" => self.cmd_ban(&m, &arg).await,
             "ban_artist" => self.cmd_ban_artist(&m, &arg).await,
             "help" => self.cmd_help(&m).await,
+            "fav" => self.cmd_fav(&m).await,
+            "favs" => self.cmd_favs(&m).await,
+            "advice" => self.cmd_advice(&m).await,
             _ => {}
         }
     }
@@ -173,7 +187,29 @@ impl Commands {
         if let Some(r) = self.jb.check_user(&m.user_id, false, Some(&lim)) {
             return self.reply(m, r).await;
         }
-        let candidates: Vec<Track> = if let Some(vid) = extract_video_id(arg) {
+        let word = arg.trim().trim_start_matches('!').to_lowercase();
+        let from_favs = FAV_WORDS.contains(&word.as_str());
+        let from_advice = ADVICE_WORDS.contains(&word.as_str());
+        if (from_favs || from_advice) && !self.viewers_on() {
+            return self.reply(m, "улюблені й поради на цьому каналі вимкнено").await;
+        }
+        let candidates: Vec<Track> = if from_favs {
+            // випадковий трек з улюблених (того, що вже в черзі, не дублюємо)
+            let in_queue: std::collections::HashSet<String> = self.jb.state()["queue"].as_array().into_iter().flatten().filter_map(|t| t["video_id"].as_str().map(String::from)).collect();
+            let mut favs: Vec<Track> = self.viewers.favorites(&m.user_id).into_iter().filter(|e| !in_queue.contains(&e.video_id)).map(|e| e.track()).collect();
+            if favs.is_empty() {
+                return self.reply_msg(m, "favs_empty", vec![("улюблене", self.first("fav"))]).await;
+            }
+            use rand::seq::SliceRandom;
+            favs.shuffle(&mut rand::rng());
+            favs.truncate(5);
+            favs
+        } else if from_advice {
+            match self.viewers.take_advice(&m.user_id) {
+                Some(t) => vec![t],
+                None => return self.reply(m, format!("спершу напиши {} — я підберу трек під твій смак 🎧", self.first("advice"))).await,
+            }
+        } else if let Some(vid) = extract_video_id(arg) {
             self.music.by_id(&vid).await.into_iter().collect()
         } else if arg.contains("list=") && arg.contains("http") {
             return self.reply(m, "плейлисти замовляти не можна — лише окремі треки 🙂").await;
@@ -212,6 +248,9 @@ impl Commands {
         }
         let dur = if chosen.duration > 0 { fmt_time(chosen.duration as f64) } else { String::new() };
         let label = chosen.label();
+        if self.viewers_on() {
+            self.viewers.ordered(&m.user_id, &m.login, &m.display_name, &chosen);
+        }
         let pos = self.jb.add(chosen, &m.user_id, &m.display_name, false);
         let when = if self.jb.is_active() {
             let wait = self.jb.eta(pos);
@@ -220,6 +259,127 @@ impl Commands {
             "заграє, коли почнеться музика".to_string()
         };
         self.reply_msg(m, "added", vec![("трек", label), ("тривалість", dur), ("місце", pos.to_string()), ("коли", when)]).await;
+    }
+
+    pub fn viewers_on(&self) -> bool {
+        self.cfg.read().unwrap().raw["viewers"]["enabled"].as_bool().unwrap_or(true)
+    }
+
+    /// «!улюблене» — додати в свої улюблені трек, що грає.
+    async fn cmd_fav(&self, m: &ChatMessage) {
+        if !self.viewers_on() {
+            return self.reply(m, "улюблені на цьому каналі вимкнено").await;
+        }
+        let Some((_, t)) = self.jb.now() else {
+            return self.reply(m, "зараз нічого не грає — нема що додати в улюблені 🙂").await;
+        };
+        if self.viewers.add_fav(&m.user_id, &m.login, &m.display_name, &t) {
+            self.reply_msg(m, "fav_added", vec![("трек", t.label()), ("замовити", self.first("request"))]).await;
+        } else {
+            self.reply(m, format!("{} уже в твоїх улюблених 💖", t.label())).await;
+        }
+    }
+
+    /// «!улюблені» — три найулюбленіші треки глядача.
+    async fn cmd_favs(&self, m: &ChatMessage) {
+        if !self.viewers_on() {
+            return self.reply(m, "улюблені на цьому каналі вимкнено").await;
+        }
+        let favs = self.viewers.favorites(&m.user_id);
+        if favs.is_empty() {
+            return self.reply_msg(m, "favs_empty", vec![("улюблене", self.first("fav"))]).await;
+        }
+        let list: Vec<String> = favs.iter().take(3).enumerate().map(|(i, e)| format!("{}) {}", i + 1, e.label())).collect();
+        let more = if favs.len() > 3 { format!(" …усього {}", favs.len()) } else { String::new() };
+        self.reply_msg(m, "favs", vec![("список", format!("{}{more}", list.join(" · "))), ("кількість", favs.len().to_string()), ("замовити", self.first("request"))]).await;
+    }
+
+    async fn radio(&self, video_id: &str) -> Vec<Track> {
+        if let Some((at, list)) = self.radio_cache.lock().unwrap().get(video_id) {
+            if crate::track::now_secs() - at < RADIO_TTL {
+                return list.clone();
+            }
+        }
+        let list = self.music.radio(video_id).await;
+        let mut c = self.radio_cache.lock().unwrap();
+        if c.len() > 200 {
+            c.clear();
+        }
+        c.insert(video_id.to_string(), (crate::track::now_secs(), list.clone()));
+        list
+    }
+
+    /// Підбір треку під смак глядача: «радіо» YouTube Music для 2–3 його найулюбленіших треків.
+    /// Вище — трек, що є в радіо кількох улюблених одразу, і знайомий глядачеві виконавець;
+    /// уже чуте, заборонене й те, що не пройде фільтри, — відкидається.
+    pub async fn advise(&self, uid: &str) -> Option<Track> {
+        let mut seeds: Vec<Track> = self.viewers.favorites(uid).into_iter().take(3).map(|e| e.track()).collect();
+        if seeds.len() < 3 {
+            for e in self.viewers.history(uid) {
+                if seeds.len() >= 3 {
+                    break;
+                }
+                if !seeds.iter().any(|s| s.video_id == e.video_id) {
+                    seeds.push(e.track());
+                }
+            }
+        }
+        if seeds.is_empty() {
+            // глядача ще не знаємо — радимо за смаком каналу
+            seeds = self.viewers.channel_top(3).into_iter().map(|(e, _)| e.track()).collect();
+        }
+        if seeds.is_empty() {
+            return None;
+        }
+        let mut skip = self.viewers.known_ids(uid);
+        skip.extend(self.viewers.advised(uid));
+        skip.extend(self.jb.state()["queue"].as_array().into_iter().flatten().filter_map(|t| t["video_id"].as_str().map(String::from)));
+        if let Some((_, t)) = self.jb.now() {
+            skip.insert(t.video_id);
+        }
+        let artists = self.viewers.artists(uid);
+        let mut radios = Vec::new();
+        for seed in &seeds {
+            radios.push(self.radio(&seed.video_id).await);
+        }
+        for t in crate::viewers::rank_radio(&radios, &skip, &artists).into_iter().take(8) {
+            if self.jb.is_banned(&t) || self.jb.check(&t, false, None).is_some() {
+                continue;
+            }
+            if self.jb.filter_reason(&t).await.is_some() {
+                continue;
+            }
+            return Some(t);
+        }
+        None
+    }
+
+    /// «!порада» — трек, максимально схожий на смак глядача.
+    async fn cmd_advice(&self, m: &ChatMessage) {
+        if !self.viewers_on() {
+            return self.reply(m, "поради на цьому каналі вимкнено").await;
+        }
+        let left = {
+            let mut at = self.advice_at.lock().unwrap();
+            let now = std::time::Instant::now();
+            let left = at.get(&m.user_id).map(|t| ADVICE_COOLDOWN.saturating_sub(now.duration_since(*t).as_secs())).unwrap_or(0);
+            if left == 0 {
+                at.insert(m.user_id.clone(), now);
+            }
+            left
+        };
+        if left > 0 {
+            return self.reply(m, format!("наступна порада — через {left} с 🙂")).await;
+        }
+        match self.advise(&m.user_id).await {
+            Some(t) => {
+                let label = t.label();
+                let dur = if t.duration > 0 { fmt_time(t.duration as f64) } else { String::new() };
+                self.viewers.set_advice(&m.user_id, t);
+                self.reply_msg(m, "advice", vec![("трек", label), ("тривалість", dur), ("замовити", self.first("request"))]).await;
+            }
+            None => self.reply_msg(m, "advice_none", vec![]).await,
+        }
     }
 
     async fn cmd_now(&self, m: &ChatMessage) {
@@ -259,6 +419,9 @@ impl Commands {
             ("now", format!("{} — що грає", c("now"))),
             ("queue", format!("{} — черга", c("queue"))),
             ("wrong", format!("{} — прибрати свій трек", c("wrong"))),
+            ("fav", format!("{} — в улюблені", c("fav"))),
+            ("favs", format!("{} улюблений — з улюблених", c("request"))),
+            ("advice", format!("{} — порада за смаком", c("advice"))),
             ("skip", format!("{} — пропустити", c("skip"))),
             ("volume", format!("{} 0-100", c("volume"))),
             ("seek", format!("{} 1:30 або +30", c("seek"))),
@@ -268,7 +431,12 @@ impl Commands {
             ("ban_artist", format!("{} [виконавець] — заборонити виконавця", c("ban_artist"))),
         ];
         if self.privileged(m) {
-            hints[4].1 = format!("{} [назва] — пропустити", c("skip"));
+            if let Some(h) = hints.iter_mut().find(|h| h.0 == "skip") {
+                h.1 = format!("{} [назва] — пропустити", c("skip"));
+            }
+        }
+        if !self.viewers_on() {
+            hints.retain(|h| !matches!(h.0, "fav" | "favs" | "advice"));
         }
         let cfg = self.cfg.read().unwrap().clone();
         let acc = Access::new(&cfg);

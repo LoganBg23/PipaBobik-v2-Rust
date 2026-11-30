@@ -180,6 +180,8 @@ pub struct Jukebox {
     pub say: Mutex<Option<SayFn>>,
     pub content_filter: Mutex<Option<FilterFn>>,
     pub announce: std::sync::atomic::AtomicBool,
+    /// Трек дограв до кінця (для пам'яті глядачів: що кому подобається).
+    pub on_played: Mutex<Option<Arc<dyn Fn(Track) + Send + Sync>>>,
 }
 
 impl Jukebox {
@@ -196,6 +198,7 @@ impl Jukebox {
             say: Mutex::new(None),
             content_filter: Mutex::new(None),
             announce: std::sync::atomic::AtomicBool::new(false),
+            on_played: Mutex::new(None),
         });
         jb.load();
         jb
@@ -1044,6 +1047,12 @@ impl Jukebox {
         if outcome == Outcome::Error && track.source == "request" {
             let text = crate::messages::render(&self.cfg.read().unwrap(), "failed", &[("нік", track.requested_by.clone()), ("трек", track.label())]);
             self.say(text).await;
+        }
+        if outcome == Outcome::Ended && !self.is_skipped(id) {
+            let f = self.on_played.lock().unwrap().clone();
+            if let Some(f) = f {
+                f(track.clone());
+            }
         }
         {
             let mut st = self.st.lock().unwrap();
