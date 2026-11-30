@@ -210,3 +210,21 @@ async fn startup_volume_and_widget_transparency_are_settings() {
     let (_, st) = t.get("/api/state").await;
     assert_eq!(st["widget"]["opacity"], 35);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_pin_and_unknown_version() {
+    let t = T::new(CONFIGURED).await;
+    let (s, v) = t.post("/api/update", json!({"action": "versions"})).await;
+    assert_eq!(s, 200);
+    assert!(v["items"].is_array());
+    // фіксація версії: є — нічого не пропонуємо; «unpin» знімає
+    pipabobik_core::updater::set_pin(Some("2.0.10"));
+    let (_, v) = t.get("/api/update").await;
+    assert_eq!(v["pinned"], "2.0.10");
+    assert_eq!(v["available"], false);
+    let (_, v) = t.post("/api/update", json!({"action": "unpin"})).await;
+    assert!(v["pinned"].is_null());
+    // невідома версія — зрозуміла помилка
+    let (s, _) = t.post("/api/update", json!({"action": "install_version", "version": "1.0.0"})).await;
+    assert_eq!(s, 404);
+}

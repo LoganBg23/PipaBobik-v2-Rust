@@ -33,6 +33,46 @@ const KEEP: &[&str] = &["config.toml", "cookies.txt"];
 const KEEP_DIRS: &[&str] = &["data", "bin", ".git", "target"];
 
 /// Версія цієї збірки: GitHub Actions вписує номер збірки, інакше — версія з Cargo.toml.
+/// Позначки версій із репозиторію: «перевірена», «не рекомендую», примітки (папка rollback/).
+const ROLLBACK_URL: &str = "https://raw.githubusercontent.com/LoganBg23/PipaBobik-v2-Rust/main/rollback/versions.json";
+
+/// Зафіксована версія: після відкату бот не пропонує оновлень, доки людина сама не натисне «Оновити».
+fn pin_file() -> PathBuf {
+    paths::root().join("data").join("update-pin")
+}
+pub fn pinned() -> Option<String> {
+    std::fs::read_to_string(pin_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+pub fn set_pin(v: Option<&str>) {
+    match v {
+        Some(v) => {
+            let _ = std::fs::create_dir_all(paths::root().join("data"));
+            let _ = std::fs::write(pin_file(), v);
+        }
+        None => {
+            let _ = std::fs::remove_file(pin_file());
+        }
+    }
+}
+
+/// Резервні копії попередніх версій на цьому комп'ютері (data\backups\pipabobik-ДАТА-ЧАС-ВЕРСІЯ.zip).
+pub fn local_backups(root: &Path) -> Vec<(String, PathBuf, u64)> {
+    let mut out: Vec<(String, PathBuf, u64)> = std::fs::read_dir(root.join("data").join("backups"))
+        .map(|r| {
+            r.flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    let name = p.file_name()?.to_str()?.to_string();
+                    let ver = name.strip_prefix("pipabobik-")?.strip_suffix(".zip")?.splitn(3, '-').nth(2)?.to_string();
+                    (!parse_version(&ver).is_empty()).then(|| (ver, p.clone(), e.metadata().map(|m| m.len()).unwrap_or(0)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| b.1.cmp(&a.1)); // найсвіжіші копії першими
+    out
+}
+
 pub fn version() -> &'static str {
     option_env!("PIPABOBIK_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
@@ -65,6 +105,8 @@ struct S {
     error: String,
     checked_at: f64,
     just_updated: Value,
+    /// Випуски з GitHub (для списку версій і відкату).
+    releases: Vec<Value>,
 }
 
 pub struct Updater {
@@ -112,9 +154,70 @@ impl Updater {
         self.notify();
     }
 
+    /// Є новіша версія і її пропонуємо (не після відкату із фіксацією версії).
     pub fn available(&self) -> bool {
+        self.newer_exists() && pinned().is_none()
+    }
+
+    /// На GitHub є новіша версія (навіть якщо версію зафіксовано).
+    pub fn newer_exists(&self) -> bool {
         let s = self.s.lock().unwrap();
         s.latest["tag"].as_str().map(|t| newer(t, version())).unwrap_or(false) && s.latest["url"].is_string()
+    }
+
+    /// Усі версії для відкату: випуски GitHub + копії на цьому комп'ютері + позначки з rollback/versions.json.
+    pub async fn versions(&self) -> Value {
+        if self.s.lock().unwrap().releases.is_empty() {
+            self.check().await;
+        }
+        let releases = self.s.lock().unwrap().releases.clone();
+        let marks: Value = async {
+            let r = self.http.get(ROLLBACK_URL).header("User-Agent", "pipabobik-updater").timeout(Duration::from_secs(15)).send().await.ok()?;
+            if !r.status().is_success() {
+                return None;
+            }
+            r.json::<Value>().await.ok()
+        }
+        .await
+        .unwrap_or(Value::Null);
+        let local = local_backups(paths::root());
+        let latest = releases.iter().map(|r| r["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string()).max_by(|a, b| parse_version(a).cmp(&parse_version(b))).unwrap_or_default();
+        let mut items: Vec<Value> = Vec::new();
+        let mut push = |ver: String, date: Value, title: String, url: Value, size: u64, local: Option<&(String, PathBuf, u64)>| {
+            let m = &marks["versions"][&ver];
+            items.push(json!({
+                "version": ver,
+                "date": date,
+                "title": title,
+                "url": url,
+                "size": size,
+                "status": m["status"].as_str().unwrap_or(""),
+                "note": m["note"].as_str().unwrap_or(""),
+                "local": local.map(|l| l.1.to_string_lossy().into_owned()),
+                "local_size": local.map(|l| l.2),
+                "current": ver == version().trim_start_matches('v'),
+                "latest": ver == latest,
+            }));
+        };
+        for r in &releases {
+            let ver = r["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+            if parse_version(&ver).is_empty() {
+                continue;
+            }
+            let asset = r["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == ASSET));
+            let title = first_line(r["name"].as_str().filter(|s| !s.is_empty()).or(r["body"].as_str()).unwrap_or(""));
+            push(ver.clone(), r["published_at"].clone(), title, asset.map(|a| a["browser_download_url"].clone()).unwrap_or(Value::Null), asset.and_then(|a| a["size"].as_u64()).unwrap_or(0), local.iter().find(|l| l.0 == ver));
+        }
+        // копії старих версій, яких уже немає серед останніх випусків
+        let on_github: std::collections::HashSet<String> = releases.iter().map(|r| r["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string()).collect();
+        for l in &local {
+            if !on_github.contains(&l.0) {
+                push(l.0.clone(), Value::Null, "Копія на цьому комп'ютері".into(), Value::Null, 0, Some(l));
+            }
+        }
+        items.sort_by(|a, b| parse_version(b["version"].as_str().unwrap_or("")).cmp(&parse_version(a["version"].as_str().unwrap_or(""))));
+        items.dedup_by(|a, b| a["version"] == b["version"]);
+        json!({"items": items, "current": version().trim_start_matches('v'), "pinned": pinned(), "marks": !marks.is_null()})
     }
 
     pub fn summary(&self) -> Value {
@@ -131,6 +234,8 @@ impl Updater {
             "notes": s.notes.iter().take(12).collect::<Vec<_>>(),
             "error": s.error,
             "checked_at": s.checked_at,
+            "pinned": pinned(),
+            "newer": s.latest["tag"].as_str().map(|t| newer(t, version())).unwrap_or(false),
             "just_updated": s.just_updated,
             "downloaded": s.latest["tag"].as_str().map(|t| archive_ready(paths::root(), t, s.latest["size"].as_u64().unwrap_or(0))).unwrap_or(false),
             "source": format!("https://github.com/{REPO}/releases"),
@@ -207,6 +312,7 @@ impl Updater {
             });
             s.notes = notes;
             s.checked_at = now_secs();
+            s.releases = list.iter().map(|r| (*r).clone()).collect();
             Ok(())
         }
         .await;
@@ -618,10 +724,18 @@ pub async fn run_job(job: UpdateJob, http: reqwest::Client, emit: impl Fn(Ev) + 
                     if job.url.is_empty() {
                         return Err("невідомо, звідки завантажувати — перевірте оновлення ще раз".into());
                     }
+                    // відкат на копію з цього комп'ютера — без інтернету
+                    let local = Path::new(&job.url);
+                    if !job.url.starts_with("http") && local.is_file() {
+                        let _ = std::fs::create_dir_all(archive.parent().unwrap_or(&t));
+                        std::fs::copy(local, &archive).map_err(|e| format!("не вдалося взяти копію з комп'ютера: {e}"))?;
+                        emit(Ev::Step("download", "done", "Беру копію з цього комп'ютера — завантажувати не треба".into()));
+                    } else {
                     emit(Ev::Step("download", "active", "Завантажую з GitHub…".into()));
                     let e2 = emit.clone();
                     download_progress(&http, &job.url, &archive, move |a, b| e2(Ev::Progress(a, b))).await?;
                     emit(Ev::Step("download", "done", format!("Завантажено з GitHub ({} МБ)", mb(std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0)))));
+                    }
                 }
                 // 3. перевірка
                 emit(Ev::Step("verify", "active", "Перевіряю архів…".into()));
@@ -736,6 +850,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finds_local_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = dir.path().join("data").join("backups");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("pipabobik-20261101-120000-2.0.10.zip"), b"zip").unwrap();
+        std::fs::write(b.join("pipabobik-20261120-090000-2.0.14.zip"), b"zip2").unwrap();
+        std::fs::write(b.join("not-a-backup.zip"), b"x").unwrap();
+        let l = local_backups(dir.path());
+        assert_eq!(l.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["2.0.14", "2.0.10"]);
+        assert_eq!(l[0].2, 4);
+    }
+
+    #[test]
     fn versions() {
         assert!(newer("v2.0.12", "2.0.9"));
         assert!(!newer("v2.0.9", "2.0.9"));
@@ -821,5 +948,39 @@ mod tests {
         let job = UpdateJob { target: target.clone(), tag: "v9.0.1".into(), url: "http://127.0.0.1:1/x".into(), ..Default::default() };
         assert!(!run_job(job, reqwest::Client::new(), |_| {}).await);
         assert_eq!(std::fs::read_to_string(target.join(EXE)).unwrap(), "v9");
+    }
+
+    #[tokio::test]
+    async fn rollback_from_local_backup_without_internet() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("inst");
+        std::fs::create_dir_all(target.join("data")).unwrap();
+        std::fs::write(target.join(EXE), "v2").unwrap();
+        std::fs::create_dir_all(target.join("obs")).unwrap();
+        std::fs::write(target.join("obs/pipabobik.lua"), "lua2").unwrap();
+        std::fs::write(target.join("config.toml"), "мій").unwrap();
+        // резервна копія старої версії — так, як її робить backup(): файли без верхньої папки
+        let local = dir.path().join("pipabobik-20261101-120000-1.0.0.zip");
+        {
+            let f = std::fs::File::create(&local).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let o = zip::write::SimpleFileOptions::default();
+            for (n, d) in [(EXE.to_string(), "v1"), ("obs/pipabobik.lua".to_string(), "lua1")] {
+                z.start_file(n.as_str(), o).unwrap();
+                z.write_all(d.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let size = std::fs::metadata(&local).unwrap().len();
+        let job = UpdateJob { target: target.clone(), tag: "v1.0.0".into(), message: "відкат".into(), url: local.to_string_lossy().into_owned(), size, ..Default::default() };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = events.clone();
+        assert!(run_job(job, reqwest::Client::new(), move |e| ev.lock().unwrap().push(e.json())).await);
+        assert_eq!(std::fs::read_to_string(target.join(EXE)).unwrap(), "v1");
+        assert_eq!(std::fs::read_to_string(target.join("obs/pipabobik.lua")).unwrap(), "lua1");
+        assert_eq!(std::fs::read_to_string(target.join("config.toml")).unwrap(), "мій");
+        assert!(events.lock().unwrap().iter().any(|e| e["key"] == "download" && e["text"].as_str().unwrap_or("").contains("комп'ютера")));
+        // поточна версія (v2) теж збереглась — можна повернутись уперед
+        assert!(std::fs::read_dir(target.join("data/backups")).unwrap().count() >= 1);
     }
 }

@@ -371,6 +371,18 @@
   .addpl { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
   .addpl #plLink { grid-column: 1 / -1; }
 
+  /* версії для відкату */
+  .ver { align-items: flex-start; padding: 10px 6px 10px 12px; }
+  .ver .nm { white-space: normal; }
+  .ver .nm b { font-weight: 600; }
+  .ver .meta2 { display: block; font-size: 12px; font-weight: 400; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ver .note { display: block; font-size: 12px; font-weight: 400; color: var(--warn); margin-top: 2px; }
+  .vb { display: inline-flex; align-items: center; height: 18px; padding: 0 7px; margin-left: 4px; border-radius: 999px; font-size: 11px; font-weight: 600; vertical-align: 1px; background: var(--raised); color: var(--soft); }
+  .vb.now { background: rgba(255, 61, 154, .2); color: var(--blush); }
+  .vb.ok { background: rgba(143, 240, 200, .14); color: var(--ok); }
+  .vb.bad { background: rgba(255, 143, 168, .16); color: var(--bad); }
+  .ver .btn { margin-top: 2px; }
+
   /* тексти повідомлень */
   .msg .mh { display: flex; align-items: baseline; gap: 8px; }
   .msg .mh .lb { flex: 1; min-width: 0; }
@@ -801,7 +813,20 @@
         <div class="set"><span><span class="lb" id="updVer">pipabobik</span><small id="updState">Нові версії завантажуються з GitHub</small></span>
           <button class="btn" id="updBtn">Перевірити</button></div>
       </div>
+      <div class="card" id="pinCard" hidden style="margin-top:10px">
+        <div class="set"><span><span class="lb" id="pinTitle">Версію зафіксовано</span><small id="pinText">Після відкату бот не пропонує оновлень, доки ви самі не натиснете кнопку</small></span>
+          <button class="btn pri" id="pinUpdate">Оновити</button></div>
+      </div>
       <p class="lead" style="padding-top:12px">Перед оновленням pipabobik завжди спитає. Черга, налаштування й бан-лист зберігаються.</p>
+
+      <div class="gtitle">Відкат</div>
+      <div class="card">
+        <div class="set"><span><span class="lb">Повернути попередню версію</span><small id="rbHint">Якщо після оновлення щось не так</small></span>
+          <button class="btn" id="rbQuick" disabled>Повернути</button></div>
+      </div>
+      <div class="gtitle">Інші версії</div>
+      <p class="lead">«Перевірена» — працювала на стрімі без проблем. «Є на ПК» — ставиться без інтернету, з резервної копії.</p>
+      <ul class="pls" id="verList"><li class="empty">Завантажую список версій…</li></ul>
     </div></div>
   </section>
 
@@ -1011,6 +1036,7 @@
     if (id === "pg-errors") loadErrors(true);
     if (id === "pg-accounts") renderAccounts();
     if (id === "pg-chat") loadMessages();
+    if (id === "pg-update") loadVersions();
     widgetPreview(id === "pg-obs");
     const f = $(id).querySelector("[data-back]") || $("q");
     if (id !== "scr-main" && f) f.focus({ preventScroll: true });
@@ -1927,6 +1953,13 @@
     $("verLine").textContent = u.available ? `${ver} · є нова версія ${u.latest || ""}` : `${ver}${u.current_known ? " · остання версія" : ""}`;
     $("hintUpd").textContent = u.available ? `нова версія: ${u.message || u.latest}` : "нові версії з GitHub · завжди з підтвердженням";
     $("updBadge").hidden = !u.available;
+    // зафіксована версія після відкату
+    $("pinCard").hidden = !u.pinned;
+    if (u.pinned) {
+      $("pinTitle").textContent = `Версію ${u.pinned} зафіксовано`;
+      $("pinText").textContent = u.newer ? `Є новіша ${u.latest}, але бот її не пропонує, доки ви не натиснете «Оновити».` : "Бот не пропонуватиме оновлень, доки ви не натиснете «Оновити».";
+      $("pinUpdate").textContent = u.newer ? `Оновити до ${u.latest}` : "Зняти фіксацію";
+    }
     const bar = $("updBar");
     bar.hidden = !u.available || (u.latest === updLaterSha && !busy);
     $("updMsg").textContent = u.current_known ? (u.message || "") + (u.downloaded ? " · уже завантажено з GitHub" : "")
@@ -1961,6 +1994,58 @@
     try { await api("/api/update", { action: "install" }); } catch {}
   }
   $("updGo").onclick = startUpdate;
+
+  // ── відкат: список версій, повернення, фіксація ──
+  let versions = null;
+  const vDate = (d) => d ? new Date(d).toLocaleDateString("uk-UA", { day: "numeric", month: "short" }) : "";
+  const cmpVer = (a, b) => { const x = a.split(".").map(Number), y = b.split(".").map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d; } return 0; };
+  async function loadVersions() {
+    try { versions = await api("/api/update", { action: "versions" }); } catch { return; }
+    renderVersions();
+  }
+  // куди «повернути попередню»: перевірена старша версія, інакше найновіша старша без позначки «не рекомендую»
+  function rollbackTarget() {
+    if (!versions) return null;
+    const older = versions.items.filter((v) => cmpVer(v.version, versions.current) < 0 && v.status !== "broken" && (v.url || v.local));
+    return older.find((v) => v.status === "stable") || older[0] || null;
+  }
+  function renderVersions() {
+    if (!versions) return;
+    const t = rollbackTarget();
+    $("rbQuick").disabled = !t;
+    $("rbQuick").textContent = t ? `Повернути ${t.version}` : "Повернути";
+    $("rbHint").textContent = t ? `${t.status === "stable" ? "Остання перевірена" : "Попередня"} версія — ${t.title || t.version}${t.local ? " · є на ПК" : ""}` : "Старіших робочих версій не знайдено";
+    $("verList").innerHTML = versions.items.length ? versions.items.slice(0, 15).map((v) => {
+      const older = cmpVer(v.version, versions.current) < 0;
+      const badges = (v.current ? '<span class="vb now">зараз</span>' : "") + (v.latest && !v.current ? '<span class="vb">найновіша</span>' : "")
+        + (v.status === "stable" ? '<span class="vb ok">перевірена</span>' : "") + (v.status === "broken" ? '<span class="vb bad">не рекомендую</span>' : "")
+        + (v.local ? '<span class="vb">є на ПК</span>' : "");
+      const btn = v.current ? "" : (v.url || v.local) ? `<button type="button" class="btn sm" data-ver="${esc(v.version)}">${older ? "Повернути" : "Встановити"}</button>` : "";
+      return `<li class="pl ver ${v.current ? "on" : ""}"><span class="nm"><b>${esc(v.version)}</b>${badges}
+          <small class="meta2" title="${esc(v.title)}">${esc([vDate(v.date), v.title].filter(Boolean).join(" · "))}</small>
+          ${v.note ? `<small class="note">${esc(v.note)}</small>` : ""}</span>${btn}</li>`;
+    }).join("") : `<li class="empty">Список версій недоступний — перевірте інтернет.</li>`;
+  }
+  async function installVersion(ver) {
+    const v = versions && versions.items.find((x) => x.version === ver);
+    if (!v) return;
+    const older = cmpVer(v.version, versions.current) < 0;
+    const s = state || {};
+    const where = v.local ? "з копії на цьому комп'ютері (без інтернету)" : "з GitHub";
+    const text = (v.title ? `${v.title}\n\n` : "") + (v.status === "broken" && v.note ? `Увага: ${v.note}\n\n` : "")
+      + `pipabobik поставить версію ${v.version} ${where} і перезапуститься: бот і це вікно закриються й відкриються знову, музика замовкне на кілька секунд. `
+      + "OBS не закриватиметься" + (s.streaming ? " — трансляція йде далі" : "") + ". Черга, налаштування й бан-лист збережуться."
+      + (older && !v.latest ? "\n\nПісля відкату версію буде зафіксовано: оновлення не пропонуватимуться, доки ви не натиснете «Оновити»." : "");
+    if (!await ask(older ? `Повернути версію ${v.version}?` : `Встановити версію ${v.version}?`, text, older ? "Повернути й перезапустити" : "Встановити й перезапустити", v.status === "broken")) return;
+    try { await api("/api/update", { action: "install_version", version: v.version, source: v.local ? "local" : "github" }); } catch {}
+  }
+  $("verList").addEventListener("click", (e) => { const b = e.target.closest("[data-ver]"); if (b) installVersion(b.dataset.ver); });
+  $("rbQuick").onclick = () => { const t = rollbackTarget(); if (t) installVersion(t.version); };
+  $("pinUpdate").onclick = async () => {
+    const u = state && state.update;
+    if (u && u.newer) return startUpdate();  // «Оновити» знімає фіксацію
+    try { await api("/api/update", { action: "unpin" }); toast("Фіксацію знято — бот знову пропонуватиме оновлення"); } catch {}
+  };
   $("updLater").onclick = () => {
     updLaterSha = state && state.update ? state.update.latest : "";
     try { localStorage.setItem("pipabobik.updLater", updLaterSha); } catch {}

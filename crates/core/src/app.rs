@@ -346,11 +346,21 @@ impl Bot {
             up.set("error", if e.is_empty() { "На GitHub немає файлу нової версії" } else { &e });
             return;
         };
+        let tag = latest["tag"].as_str().unwrap_or("").to_string();
+        let message = latest["message"].as_str().unwrap_or("").to_string();
+        self.install_version(tag, message, url, latest["size"].as_u64().unwrap_or(0)).await;
+    }
+
+    /// Встановлює вказану версію (оновлення чи відкат): `url` — архів на GitHub або копія на цьому комп'ютері.
+    pub async fn install_version(self: &Arc<Self>, tag: String, message: String, url: String, size: u64) {
+        let up = &self.updates;
+        let st = up.state();
+        if st == "downloading" || st == "installing" {
+            return;
+        }
         up.set("installing", "");
         // OBS ніколи не закриваємо: оновлюється й перезапускається лише сам pipabobik
         let (obs_pid, obs_exe) = (0u32, String::new());
-        let tag = latest["tag"].as_str().unwrap_or("").to_string();
-        let message = latest["message"].as_str().unwrap_or("").to_string();
         // запущений PipaBobik.exe не можна замінити — оновлює його копія з TEMP
         let copy = match std::env::current_exe().and_then(|exe| {
             let dest = std::env::temp_dir().join(format!("pipabobik-update-{}{}", std::process::id(), if cfg!(windows) { ".exe" } else { "" }));
@@ -373,7 +383,7 @@ impl Bot {
             "--url".into(),
             url,
             "--size".into(),
-            latest["size"].as_u64().unwrap_or(0).to_string(),
+            size.to_string(),
             "--bot-pid".into(),
             std::process::id().to_string(),
             "--obs-pid".into(),

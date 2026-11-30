@@ -546,6 +546,7 @@ async fn api_update_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
             if st == "downloading" || st == "installing" {
                 return Json(up.summary()).into_response();
             }
+            crate::updater::set_pin(None); // людина сама натиснула «Оновити» — фіксацію знято
             if up.latest()["tag"].is_null() {
                 up.check().await;
             }
@@ -557,6 +558,50 @@ async fn api_update_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
             tokio::spawn(async move { b2.install_update().await }); // далі стан приходить через події
         }
         "dismiss" => up.dismiss(),
+        // список версій для відкату
+        "versions" => return Json(up.versions().await).into_response(),
+        // зняти фіксацію версії — знову пропонувати оновлення
+        "unpin" => {
+            crate::updater::set_pin(None);
+            up.check().await;
+        }
+        // встановити конкретну версію: відкат (з GitHub або з копії на комп'ютері) чи перехід уперед
+        "install_version" => {
+            let st = up.state();
+            if st == "downloading" || st == "installing" {
+                return Json(up.summary()).into_response();
+            }
+            let d = body(&b);
+            let want = as_str(&d["version"]).trim().trim_start_matches('v').to_string();
+            let list = up.versions().await;
+            let Some(v) = list["items"].as_array().and_then(|a| a.iter().find(|x| x["version"] == want.as_str())).cloned() else {
+                return err(StatusCode::NOT_FOUND, &format!("Версії {want} немає ні на GitHub, ні на цьому комп'ютері"));
+            };
+            if v["current"].as_bool().unwrap_or(false) {
+                return err(StatusCode::CONFLICT, "Ця версія вже встановлена");
+            }
+            // копія на комп'ютері — якщо попросили або якщо на GitHub файлу немає
+            let use_local = (d["source"] == "local" || v["url"].is_null()) && v["local"].is_string();
+            let (url, size) = if use_local {
+                (v["local"].as_str().unwrap_or("").to_string(), v["local_size"].as_u64().unwrap_or(0))
+            } else {
+                (v["url"].as_str().unwrap_or("").to_string(), v["size"].as_u64().unwrap_or(0))
+            };
+            if url.is_empty() {
+                return err(StatusCode::NOT_FOUND, &format!("Файлу версії {want} немає"));
+            }
+            // не найновіша — фіксуємо, щоб бот не пропонував одразу оновитись назад
+            if v["latest"].as_bool().unwrap_or(false) {
+                crate::updater::set_pin(None);
+            } else {
+                crate::updater::set_pin(Some(&want));
+            }
+            let older = crate::updater::newer(crate::updater::version(), &want);
+            let message = format!("{} {want}{}", if older { "Повернення до версії" } else { "Встановлення версії" }, if use_local { " (копія з комп'ютера)" } else { "" });
+            tracing::info!("{message}");
+            let b2 = bot.clone();
+            tokio::spawn(async move { b2.install_version(format!("v{want}"), message, url, size).await });
+        }
         _ => return err(StatusCode::BAD_REQUEST, "unknown action"),
     }
     Json(up.summary()).into_response()
