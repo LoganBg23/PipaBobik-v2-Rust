@@ -12,7 +12,7 @@ window.PipaUi = (() => {
 @keyframes pbsIn{from{opacity:0}}@keyframes pbsOut{to{opacity:0;visibility:hidden}}
 .pbs .hint{position:absolute;bottom:14px;left:0;right:0;text-align:center;font:500 12.5px system-ui,"Segoe UI",sans-serif;color:rgba(253,234,244,.55);opacity:0;animation:pbF .6s 2.6s forwards}
 .pbs .ly{font:italic 600 32px/1.18 "PB Serif","Playfair Display",Georgia,serif;text-align:center;text-shadow:0 0 22px rgba(255,61,154,.55);text-wrap:balance;margin:0;position:relative;z-index:2}
-.pbs .ly.big{font-size:44px}.pbs .ly.sm{font-size:22px;line-height:1.3;text-shadow:0 0 14px rgba(255,61,154,.4)}.pbs .ly.xs{font-size:19px;line-height:1.35}
+.pbs .ly{font-variant-numeric:lining-nums}.pbs .ly.big{font-size:44px}.pbs .ly.sm{font-size:22px;line-height:1.3;text-shadow:0 0 14px rgba(255,61,154,.4)}.pbs .ly.xs{font-size:19px;line-height:1.35}
 .pbs .hand{font:600 30px/1.2 "PB Hand",Caveat,cursive;color:#ffb3d6;text-align:center;margin:0;position:relative;z-index:2}
 .pbs .caps{font-style:normal;letter-spacing:.06em;color:#ffb3d6}
 .pbs .w{display:inline-block;opacity:0;animation:pbW .8s cubic-bezier(.2,.7,.2,1) forwards;animation-delay:var(--d)}
@@ -220,6 +220,29 @@ window.PipaUi = (() => {
       const body = lines.map((l) => { const h = line(l, t, "sm", 0.08); t += l.split(" ").length * 0.08 + 1.5; return h; }).join("");
       return `<svg style="position:absolute;left:0;right:0;bottom:0;width:100%;height:300px" viewBox="0 0 480 300" preserveAspectRatio="xMidYMax meet" aria-hidden="true">${daisy(70, 150, 0.2, 0.85)}${daisy(170, 210, 0.5)}${daisy(300, 180, 0.8, 0.95)}${daisy(410, 140, 1.1, 0.8)}</svg>
         <div style="position:relative;z-index:1;display:flex;flex-direction:column;gap:10px;margin-top:-150px;max-width:420px">${line("Тримай квіточки.", 2.2, "", 0.14)}${body}</div>`;
+    } },
+    // лише 31 грудня
+    31: { html: () => {
+      const fw = (x, y, d, c, r = 34) => `<g transform="translate(${x} ${y})"><g class="fw" style="--d:${d}s">${Array.from({ length: 14 }, (_, i) => { const a = (i / 14) * Math.PI * 2; return `<circle cx="${(Math.cos(a) * r).toFixed(1)}" cy="${(Math.sin(a) * r).toFixed(1)}" r="${i % 2 ? 2.6 : 3.4}" fill="${c}"/>`; }).join("")}<circle r="5" fill="#fff"/></g></g>`;
+      const bulbs = Array.from({ length: 11 }, (_, i) => { const x = 22 + i * 23.6, y = 30 + Math.sin((i / 10) * Math.PI) * 16;
+        return `<line x1="${x}" y1="${y - 3}" x2="${x}" y2="${y + 2}" stroke="#2b1024" stroke-width="3"/><circle class="bulb" style="--d:${(i % 3) * 0.45}s" cx="${x}" cy="${y + 8}" r="6" fill="${["#ffc83d", "#ff3d9a", "#8ff0c8", "#b78cff"][i % 4]}"/>`; }).join("");
+      return `<style>.pbs .fw{opacity:0;animation:pbFw 2.4s ease-out var(--d) infinite}
+@keyframes pbFw{0%{opacity:1;transform:scale(.05)}55%{opacity:1}100%{opacity:0;transform:scale(1)}}
+.pbs .bulb{animation:pbBulb 1.4s ease-in-out var(--d) infinite}@keyframes pbBulb{50%{opacity:.25}}</style>
+      ${snow(30)}
+      <div class="rise" style="--d:.1s">${svg(280, 230, `<defs><clipPath id="pbWin"><rect x="22" y="22" width="236" height="176" rx="10"/></clipPath><linearGradient id="pbSky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0d0a2e"/><stop offset="1" stop-color="#3a1550"/></linearGradient></defs>
+        <rect x="10" y="10" width="260" height="200" rx="16" fill="#f3d9e8"/>
+        <g clip-path="url(#pbWin)"><rect x="22" y="22" width="236" height="176" fill="url(#pbSky)"/>
+          <circle cx="214" cy="56" r="14" fill="#fff4c9"/><circle cx="220" cy="51" r="13" fill="#141036"/>
+          ${fw(80, 82, 0.6, "#ffc83d", 44)}${fw(182, 100, 1.4, "#ff3d9a", 50)}${fw(112, 140, 2.1, "#8ff0c8", 36)}${fw(212, 158, 2.8, "#b78cff", 38)}
+          <path d="M22 198 V176 h26 v-20 h22 v28 h30 v-38 h24 v38 h28 v-24 h30 v24 h26 v-30 h28 V198Z" fill="#1a0b26"/>
+          ${[[34, 182], [58, 164], [112, 172], [136, 158], [168, 182], [196, 180], [238, 184]].map(([x, y], i) => `<rect class="bulb" style="--d:${(i * 0.5) % 2}s" x="${x}" y="${y}" width="6" height="7" fill="#ffd45c"/>`).join("")}</g>
+        <rect x="137" y="22" width="6" height="176" fill="#f3d9e8"/><rect x="22" y="107" width="236" height="6" fill="#f3d9e8"/>
+        <path d="M6 206 q20 -12 40 -4 q30 -10 60 -2 q40 -12 80 -2 q40 -10 88 2 V214 H6Z" fill="#fff"/>
+        <path d="M18 34 Q140 64 262 34" fill="none" stroke="#2b1024" stroke-width="2.5"/>${bulbs}`)}</div>
+      ${line("Єбать, ти стримити зібралась?", 0.9, "", 0.12)}
+      ${line("31ше, новий рік за вікном скоро,", 2.2, "sm", 0.12)}${line("а ти отако.", 3.1, "sm", 0.14)}
+      <p class="hand" style="font-size:40px">${words("Нада відпочивать", 4, 0.2)}</p>`;
     } },
   };
 

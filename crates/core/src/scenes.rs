@@ -31,28 +31,41 @@ pub fn today() -> String {
     chrono::Local::now().date_naive().format("%Y-%m-%d").to_string()
 }
 
-fn load(file: &Path) -> (u32, String) {
-    let v: Value = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
-    (v["next"].as_u64().unwrap_or(1).max(1) as u32, v["day"].as_str().unwrap_or("").to_string())
+/// Окрема сцена, що буває лише 31 грудня (поза чергою 1–28).
+pub const NYE: u32 = 31;
+
+fn load(file: &Path) -> Value {
+    std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
 /// Яку сцену показати сьогодні (None — сьогодні вже була або всі 28 позаду).
+/// 31 грудня — своя сцена; черга того дня стоїть і продовжиться завтра.
 pub fn pending(file: &Path, today: &str) -> Option<u32> {
-    let (next, day) = load(file);
-    (next <= LAST && day != today).then_some(next)
+    let v = load(file);
+    if today.ends_with("-12-31") {
+        return (v["nye"].as_str() != Some(today)).then_some(NYE);
+    }
+    let next = v["next"].as_u64().unwrap_or(1).max(1) as u32;
+    (next <= LAST && v["day"].as_str() != Some(today)).then_some(next)
 }
 
-/// Сцену закрили кліком — наступна буде завтра. Повертає, чи щось змінилось.
+/// Сцену закрили кліком. Повертає, чи щось змінилось.
 pub fn done(file: &Path, n: u32, today: &str) -> bool {
     if pending(file, today) != Some(n) {
         return false;
+    }
+    let mut v = load(file);
+    if n == NYE {
+        v["nye"] = json!(today);
+    } else {
+        v["next"] = json!(n + 1);
+        v["day"] = json!(today);
     }
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = file.with_extension("tmp");
-    let data = json!({"next": n + 1, "day": today}).to_string();
-    std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, file).is_ok()
+    std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, file).is_ok()
 }
 
 /// Діапазон байтів із заголовка Range ("bytes=a-b", "bytes=a-", "bytes=-n").
@@ -97,6 +110,26 @@ mod tests {
         }
         assert_eq!(pending(&f, "2027-06-01"), None);
         assert_eq!(pending(&f, "2030-01-01"), None);
+    }
+
+    #[test]
+    fn new_years_eve_is_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("ui.json");
+        assert!(done(&f, 1, "2026-12-30"));
+        // 31 грудня — своя сцена, черга не рухається
+        assert_eq!(pending(&f, "2026-12-31"), Some(NYE));
+        assert!(!done(&f, 2, "2026-12-31"));
+        assert!(done(&f, NYE, "2026-12-31"));
+        assert_eq!(pending(&f, "2026-12-31"), None);
+        assert_eq!(pending(&f, "2027-01-01"), Some(2));
+        assert!(done(&f, 2, "2027-01-01"));
+        // і наступного року знову
+        assert_eq!(pending(&f, "2027-12-31"), Some(NYE));
+        // навіть коли всі 28 позаду
+        std::fs::write(&f, r#"{"next":29,"day":"2027-02-01"}"#).unwrap();
+        assert_eq!(pending(&f, "2027-12-31"), Some(NYE));
+        assert_eq!(pending(&f, "2028-01-01"), None);
     }
 
     #[test]
