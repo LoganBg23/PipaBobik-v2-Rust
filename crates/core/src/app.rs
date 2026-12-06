@@ -46,8 +46,19 @@ pub fn setup_logging(verbose: bool, console: bool) -> Option<tracing_appender::n
     guard
 }
 
-/// Відкриває посилання в браузері за замовчуванням.
+/// Нормалізоване посилання, якщо схема — лише http чи https (інакше `None`: `file:`, UNC, власні протоколи не запускаємо).
+fn web_url(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url.trim()).ok()?;
+    (matches!(u.scheme(), "http" | "https") && u.host_str().is_some()).then(|| u.to_string())
+}
+
+/// Відкриває посилання в браузері за замовчуванням (лише http/https).
 pub fn open_url(url: &str) {
+    let Some(url) = web_url(url) else {
+        tracing::warn!("Не відкриваю посилання з недозволеною схемою: {}", url.chars().take(40).collect::<String>());
+        return;
+    };
+    let url = url.as_str();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -80,20 +91,36 @@ pub fn read_obs_state(path: &std::path::Path, started: std::time::SystemTime, ob
     }
 }
 
+/// Чи варто реагувати на новий запис OBS: змінився стан, або після ігнорованого застарілого «live»
+/// скрипт записав свіжий «live» (той самий рядок, але вже «пульс»).
+fn obs_changed(prev: Option<&str>, state: &str, stale_live: bool, fresh: bool) -> bool {
+    prev != Some(state) || (stale_live && state == "live" && fresh)
+}
+
 /// Ключ застосунку: без нього сторінки не можуть керувати ботом.
 pub fn load_key() -> String {
-    let p = paths::data_dir().join("panel.key");
-    if let Ok(k) = std::fs::read_to_string(&p) {
-        let k = k.trim().to_string();
-        if !k.is_empty() {
-            return k;
-        }
+    load_key_at(&paths::data_dir().join("panel.key"))
+}
+
+fn load_key_at(p: &std::path::Path) -> String {
+    match std::fs::read_to_string(p) {
+        Ok(k) if !k.trim().is_empty() => return k.trim().to_string(),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // файл є, але не читається (не UTF-8, заблокований): ключ можна перевипустити, але скажемо про це
+        Err(e) => tracing::warn!("Не вдалося прочитати {}: {e} — створюю новий ключ", p.display()),
     }
-    let _ = std::fs::create_dir_all(paths::data_dir());
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let k: String = (0..16).map(|_| A[rand::random_range(0..A.len())] as char).collect();
-    let _ = std::fs::write(&p, &k);
+    if let Err(e) = crate::fsutil::atomic_write(p, k.as_bytes()) {
+        tracing::warn!("Не вдалося записати {}: {e} — ключ діє лише до закриття бота", p.display());
+    }
     k
+}
+
+/// Ключ для журналу: перші символи й зірочки (журнал радять показувати іншим).
+fn mask_key(k: &str) -> String {
+    format!("{}…", k.chars().take(2).collect::<String>())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -132,6 +159,8 @@ impl Bot {
     pub fn new(cfg: Config, opts: BotOptions) -> Arc<Self> {
         let http = reqwest::Client::builder().gzip(true).connect_timeout(Duration::from_secs(10)).build().expect("http");
         let port = cfg.port();
+        // після перезапуску посеред ефіру в чат повторно не вітаємось (вікно 30 хв, див. watch_obs)
+        let greeted = if opts.restarted { now_secs() } else { 0.0 };
         let auth = Arc::new(TwitchAuth::new(
             &cfg.str("twitch", "client_id"),
             &cfg.str("twitch", "client_secret"),
@@ -181,7 +210,7 @@ impl Bot {
             obs_live: Mutex::new(None),
             google_login: Mutex::new(None),
             shutdown: watch::channel(false).0,
-            greeted: Mutex::new(0.0),
+            greeted: Mutex::new(greeted),
         });
         bot.wire();
         bot
@@ -280,12 +309,11 @@ impl Bot {
     }
 
     /// Записує зміни в config.toml (коментарі й порядок зберігаються).
-    pub fn save_config(&self, updates: &[(String, Map<String, Value>)]) {
+    /// Помилку (недоступний чи зіпсований файл) повертає викликачеві: API відповідає 500, майстер не перезапускає бота.
+    pub fn save_config(&self, updates: &[(String, Map<String, Value>)]) -> anyhow::Result<()> {
         let path = self.cfg.read().unwrap().path.clone();
         let list: Vec<(&str, Value)> = updates.iter().map(|(s, m)| (s.as_str(), Value::Object(m.clone()))).collect();
-        if let Err(e) = set_values(&path, &list) {
-            tracing::error!("Не вдалося зберегти config.toml: {e}");
-        }
+        set_values(&path, &list).inspect_err(|e| tracing::error!("Не вдалося зберегти config.toml: {e}"))
     }
 
     /// Застосовує зміни з застосунку, які не підхоплюються самі.
@@ -335,6 +363,7 @@ impl Bot {
         tracing::info!("Перезапуск: {}", args.join(" "));
         if let Err(e) = crate::proc::spawn_detached(&exe, &args, paths::root()) {
             tracing::error!("Не вдалося перезапустити: {e}");
+            let _ = std::fs::remove_file(paths::restart_mark()); // не тримаємо вікно застосунку «в перезапуску» 60 с
             return;
         }
         self.shutdown();
@@ -375,7 +404,13 @@ impl Bot {
         // запущений PipaBobik.exe не можна замінити — оновлює його копія з TEMP
         let copy = match std::env::current_exe().and_then(|exe| {
             let dest = std::env::temp_dir().join(format!("pipabobik-update-{}{}", std::process::id(), if cfg!(windows) { ".exe" } else { "" }));
-            std::fs::copy(&exe, &dest).map(|_| dest)
+            match std::fs::copy(&exe, &dest) {
+                Ok(_) => Ok(dest),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&dest); // недокопійований файл не лишаємо
+                    Err(e)
+                }
+            }
         }) {
             Ok(c) => c,
             Err(e) => {
@@ -409,6 +444,8 @@ impl Bot {
         paths::touch_restart_mark();
         if let Err(e) = crate::proc::spawn_detached(&copy, &args, &std::env::temp_dir()) {
             tracing::error!("Не вдалося запустити оновлення: {e}");
+            let _ = std::fs::remove_file(&copy); // копія на десятки МБ у %TEMP% нікому не потрібна
+            let _ = std::fs::remove_file(paths::restart_mark());
             up.set("error", &format!("Не вдалося запустити оновлення: {e}"));
             return;
         }
@@ -471,6 +508,9 @@ impl Bot {
             tracing::info!("pipabobik перезапущено");
         }
         let _ = std::fs::remove_file(paths::restart_mark());
+        // B-22: чергу треба читати саме тут, коли порт вже наш, а старий екземпляр уже зберіг `queue.json`
+        // (Bot::new читає її раніше, можливо застарілу).
+        self.jukebox.load();
         system::kill_children_with_me(); // mpv/yt-dlp закриються разом із ботом, навіть при аварійному завершенні
         if system::kill_orphan_players() > 0 {
             tracing::info!("Закрито mpv, що залишився від попереднього запуску");
@@ -478,7 +518,7 @@ impl Bot {
         updater::cleanup_after_update();
 
         let base = format!("http://localhost:{port}");
-        tracing::info!("🎀 pipabobik {} запущено · віджет: {base}/widget · панель: {base}/panel?key={}", updater::version(), self.key);
+        tracing::info!("🎀 pipabobik {} запущено · віджет: {base}/widget · панель: {base}/panel?key={} (повний ключ — у файлі panel.key в теці data)", updater::version(), mask_key(&self.key));
         if !self.player.available() {
             tracing::error!("mpv не знайдено! Встановіть: winget install -e --id shinchiro.mpv");
         }
@@ -583,6 +623,7 @@ impl Bot {
         let state_file: PathBuf = paths::data_dir().join("obs_state");
         let started = std::time::SystemTime::now() - Duration::from_secs(1);
         let mut last: Option<String> = None;
+        let mut stale_live = false; // останній запис «live» ми проігнорували як застарілий
         let mut obs_seen = self.opts.obs_mode;
         let mut missing = 0;
         let mut tick = 0u64;
@@ -590,17 +631,20 @@ impl Bot {
             tokio::time::sleep(Duration::from_secs(1)).await;
             tick += 1;
             let (state, fresh) = read_obs_state(&state_file, started, self.opts.obs_mode);
-            if Some(&state) != last.as_ref() {
-                if !state.is_empty() {
-                    *self.obs_live.lock().unwrap() = Some(state == "live");
-                    self.jukebox.changed();
-                }
+            if state.is_empty() {
+                // немає файлу чи він усічений під час запису: це не стан, попередній лишається
+                last.get_or_insert_with(String::new);
+            } else if obs_changed(last.as_deref(), &state, stale_live, fresh) {
+                stale_live = false;
+                *self.obs_live.lock().unwrap() = Some(state == "live");
+                self.jukebox.changed();
                 match state.as_str() {
                     // старий запис «live» (від минулого запуску, аварійного закриття OBS, першої версії)
                     // музику не вмикає: лише свіжий, щойно записаний скриптом OBS
                     "live" if !fresh => {
                         tracing::info!("OBS: у data/obs_state застарілий запис про трансляцію — ігнорую");
                         *self.obs_live.lock().unwrap() = None;
+                        stale_live = true;
                     }
                     "live" => {
                         obs_seen = true;
@@ -662,6 +706,41 @@ impl Bot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_url_allows_only_http_and_https() {
+        assert!(web_url("http://localhost:17777/auth").is_some());
+        assert!(web_url("https://example.com/a?b=c").is_some());
+        for bad in ["file:///C:/Windows/System32/calc.exe", r"\\host\share\x.exe", "ms-msdt:/id", "javascript:alert(1)", "calc.exe", ""] {
+            assert!(web_url(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn key_is_created_atomically_and_reused_and_masked() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("data").join("panel.key");
+        let k = load_key_at(&p);
+        assert_eq!(k.len(), 16);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), k);
+        assert_eq!(load_key_at(&p), k);
+        assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1, "тимчасових файлів не лишилось");
+        // нечитаний (не UTF-8) файл: новий ключ, а не паніка
+        std::fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(load_key_at(&p).len(), 16);
+        let m = mask_key(&k);
+        assert!(!m.contains(&k) && m.starts_with(&k[..2]));
+    }
+
+    #[test]
+    fn obs_change_detection_uses_freshness_after_stale_live() {
+        assert!(obs_changed(None, "live", false, true));
+        assert!(!obs_changed(Some("live"), "live", false, true)); // той самий запис
+        assert!(!obs_changed(Some("live"), "live", false, false)); // пульс затих: не змінюємо
+        assert!(obs_changed(Some("live"), "live", true, true)); // після ігнорованого застарілого — свіжий
+        assert!(!obs_changed(Some("live"), "live", true, false));
+        assert!(obs_changed(Some("live"), "idle", false, true));
+    }
 
     #[test]
     fn stale_obs_state_never_counts_as_live() {

@@ -1,4 +1,4 @@
-//! Оновлення PipaBobik з GitHub прямо із застосунку.
+//! Оновлення pipabobik з GitHub прямо із застосунку.
 //!
 //! Як це працює:
 //!   1. Раз на кілька годин бот питає GitHub, який останній випуск (Release) проєкту.
@@ -250,7 +250,7 @@ impl Updater {
         if res["ok"].as_bool().unwrap_or(false) {
             let tag = res["tag"].as_str().unwrap_or("").trim_start_matches('v').to_string();
             self.s.lock().unwrap().just_updated = json!({"message": res["message"], "sha": tag});
-            tracing::info!("PipaBobik оновлено до {tag}: {}", res["message"].as_str().unwrap_or(""));
+            tracing::info!("pipabobik оновлено до {tag}: {}", res["message"].as_str().unwrap_or(""));
             for w in res["warnings"].as_array().into_iter().flatten() {
                 tracing::warn!("Оновлення: {}", w.as_str().unwrap_or(""));
             }
@@ -309,6 +309,7 @@ impl Updater {
                 "date": latest["published_at"],
                 "url": asset.map(|a| a["browser_download_url"].clone()).unwrap_or(Value::Null),
                 "size": asset.map(|a| a["size"].clone()).unwrap_or(json!(0)),
+                "sha256": asset.and_then(|a| a["digest"].as_str()).and_then(parse_digest).map(Value::String).unwrap_or(Value::Null),
             });
             s.notes = notes;
             s.checked_at = now_secs();
@@ -319,7 +320,7 @@ impl Updater {
         match res {
             Ok(()) => {
                 if self.available() {
-                    tracing::info!("Доступне оновлення PipaBobik: {}", self.latest()["message"].as_str().unwrap_or(""));
+                    tracing::info!("Доступне оновлення pipabobik: {}", self.latest()["message"].as_str().unwrap_or(""));
                 }
                 self.set("idle", "");
             }
@@ -366,6 +367,7 @@ impl Updater {
             return;
         }
         let dest = archive_path(root, tag);
+        let sidecar = digest_file(&dest);
         // архіви старіших версій більше не потрібні
         if let Ok(rd) = std::fs::read_dir(stage_dir(root)) {
             for e in rd.flatten() {
@@ -374,13 +376,29 @@ impl Updater {
                 }
             }
         }
+        let expected = latest["sha256"].as_str().and_then(parse_digest);
         match download_progress(&self.http, url, &dest, |_, _| {}).await {
-            Ok(()) if archive_ready(root, tag, size) => {
-                tracing::info!("Оновлення {tag} завантажено з GitHub — його можна встановити кнопкою «Оновити»");
-                self.notify();
-            }
             Ok(()) => {
-                let _ = std::fs::remove_file(&dest);
+                // хеш від GitHub: не збігся — файл підмінено або пошкоджено, не лишаємо його
+                if let Some(exp) = &expected {
+                    let d = dest.clone();
+                    let got = tokio::task::spawn_blocking(move || sha256_file(&d)).await.ok().and_then(|r| r.ok());
+                    if got.as_deref() != Some(exp.as_str()) {
+                        let _ = std::fs::remove_file(&dest);
+                        tracing::warn!("Завантажений архів {tag} не збігається з SHA-256 від GitHub — відкинуто");
+                        return;
+                    }
+                    let _ = std::fs::write(&sidecar, exp);
+                } else {
+                    let _ = std::fs::remove_file(&sidecar);
+                }
+                if archive_ready(root, tag, size) {
+                    tracing::info!("Оновлення {tag} завантажено з GitHub — його можна встановити кнопкою «Оновити»");
+                    self.notify();
+                } else {
+                    let _ = std::fs::remove_file(&dest);
+                    let _ = std::fs::remove_file(&sidecar);
+                }
             }
             Err(e) => tracing::info!("Не вдалося заздалегідь завантажити оновлення ({e}) — завантажу під час встановлення"),
         }
@@ -392,9 +410,94 @@ pub fn archive_path(root: &Path, tag: &str) -> PathBuf {
     stage_dir(root).join(format!("{}.zip", tag.trim_start_matches('v')))
 }
 
-/// Архів уже завантажено повністю (розмір збігається з тим, що каже GitHub).
+/// SHA-256 файлу (hex, нижній регістр).
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Поле `digest` асета GitHub («sha256:<64 hex>») → hex у нижньому регістрі. Інші формати не приймаємо.
+pub fn parse_digest(s: &str) -> Option<String> {
+    let h = s.trim().strip_prefix("sha256:").unwrap_or(s.trim()).to_ascii_lowercase();
+    (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).then_some(h)
+}
+
+/// Поруч з архівом лежить `<архів>.sha256`: хеш, який GitHub оголосив для цього файлу й з яким архів збігся.
+fn digest_file(archive: &Path) -> PathBuf {
+    let mut name = archive.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    name.push(".sha256");
+    archive.with_file_name(name)
+}
+
+fn read_digest(archive: &Path) -> Option<String> {
+    parse_digest(&std::fs::read_to_string(digest_file(archive)).ok()?)
+}
+
+/// У ZIP є файл бота (у корені або в єдиній верхній папці).
+fn zip_has_exe(path: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    let Ok(mut z) = zip::ZipArchive::new(f) else { return false };
+    (0..z.len()).any(|i| {
+        z.by_index(i).map(|e| !e.is_dir() && e.enclosed_name().is_some_and(|n| n.file_name().is_some_and(|f| f == EXE) && n.components().count() <= 2)).unwrap_or(false)
+    })
+}
+
+/// Ключ перевірки: файл (шлях, розмір, час зміни) і очікуваний хеш. Результат запам'ятовується,
+/// бо `summary()` питає про готовність архіву кожного разу, коли застосунок оновлює стан.
+type ReadyKey = (PathBuf, u64, Option<std::time::SystemTime>, Option<String>);
+static READY_MEMO: Mutex<Option<(ReadyKey, bool)>> = Mutex::new(None);
+
+/// Архів уже завантажено повністю і він справжній: розмір збігається з тим, що каже GitHub,
+/// це ZIP з файлом бота, а коли хеш відомий (`<архів>.sha256`) — збігається й SHA-256.
 pub fn archive_ready(root: &Path, tag: &str, size: u64) -> bool {
-    std::fs::metadata(archive_path(root, tag)).map(|m| m.len() > 0 && (size == 0 || m.len() == size)).unwrap_or(false)
+    let path = archive_path(root, tag);
+    let Ok(m) = std::fs::metadata(&path) else { return false };
+    if !m.is_file() || m.len() == 0 || (size != 0 && m.len() != size) {
+        return false;
+    }
+    let expected = read_digest(&path);
+    let key: ReadyKey = (path.clone(), m.len(), m.modified().ok(), expected.clone());
+    if let Some((k, ok)) = &*READY_MEMO.lock().unwrap_or_else(|e| e.into_inner()) {
+        if *k == key {
+            return *ok;
+        }
+    }
+    let ok = zip_has_exe(&path) && expected.map(|h| sha256_file(&path).is_ok_and(|g| g == h)).unwrap_or(true);
+    *READY_MEMO.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, ok));
+    ok
+}
+
+/// Хеш асета випуску з GitHub (для оновлення, яке запустили без хеша). None — не вдалося дізнатися.
+async fn release_digest(http: &reqwest::Client, tag: &str) -> Option<String> {
+    let r = http
+        .get(format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}"))
+        .header("User-Agent", "pipabobik-updater")
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let v: Value = r.json().await.ok()?;
+    v["assets"].as_array()?.iter().find(|a| a["name"] == ASSET).and_then(|a| a["digest"].as_str()).and_then(parse_digest)
+}
+
+/// Відносний шлях без `..`, без абсолютних шляхів і без літери диска: лише звичайні компоненти.
+pub(crate) fn safe_rel(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.is_empty() && !rel.contains(':') && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 /// Завантаження з GitHub із прогресом (завантажено, усього байт).
@@ -486,6 +589,8 @@ pub struct UpdateJob {
     pub obs_exe: String,
     pub bot_args: Vec<String>,
     pub staged: Option<PathBuf>,
+    /// SHA-256 архіву з GitHub («sha256:…» або hex); порожньо — хеш невідомий (спробуємо дізнатись у GitHub).
+    pub sha256: String,
 }
 
 /// Кроки, які бачить людина у вікні оновлення.
@@ -604,7 +709,7 @@ fn backup(target: &Path, new: &Path, label: &str) -> Result<PathBuf, String> {
     files.dedup();
     for rel in files {
         let src = target.join(&rel);
-        if !src.is_file() || rel.contains("..") {
+        if !src.is_file() || !safe_rel(&rel) {
             continue;
         }
         let data = std::fs::read(&src).map_err(|e| e.to_string())?;
@@ -662,7 +767,7 @@ fn install_files(new: &Path, target: &Path) -> Result<Vec<String>, String> {
     }
     // прибираємо лише файли, які поставило попереднє оновлення і яких більше немає
     let mpath = target.join("data").join("update-manifest.json");
-    for rel in manifest(target).iter().filter(|r| !files.contains(r) && !r.contains("..")) {
+    for rel in manifest(target).iter().filter(|r| !files.contains(r) && safe_rel(r)) {
         let _ = std::fs::remove_file(target.join(rel));
     }
     let _ = std::fs::write(&mpath, serde_json::to_string(&files).unwrap_or_default());
@@ -710,11 +815,10 @@ pub async fn run_job(job: UpdateJob, http: reqwest::Client, emit: impl Fn(Ev) + 
         emit(Ev::Step("wait", "done", "pipabobik закрито".into()));
 
         // 2. архів з GitHub
-        let new = match &job.staged {
+        let (new, verified) = match &job.staged {
             Some(dir) => {
                 emit(Ev::Step("download", "done", "Нову версію вже завантажено".into()));
-                emit(Ev::Step("verify", "done", "Архів перевірено".into()));
-                dir.clone()
+                (dir.clone(), "Файли нової версії вже розпаковано".to_string())
             }
             None => {
                 let archive = archive_path(&t, &job.tag);
@@ -739,19 +843,41 @@ pub async fn run_job(job: UpdateJob, http: reqwest::Client, emit: impl Fn(Ev) + 
                 }
                 // 3. перевірка
                 emit(Ev::Step("verify", "active", "Перевіряю архів…".into()));
+                // очікуваний SHA-256: від запуску, від попереднього завантаження або (для файлів з GitHub) із випуску
+                let from_github = job.url.starts_with("https://github.com/");
+                let expected = match parse_digest(&job.sha256).or_else(|| read_digest(&archive)) {
+                    Some(h) => Some(h),
+                    None if from_github => release_digest(&http, &job.tag).await,
+                    None => None,
+                };
+                let note = match &expected {
+                    Some(exp) => {
+                        let a = archive.clone();
+                        let got = tokio::task::spawn_blocking(move || sha256_file(&a)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+                        if &got != exp {
+                            let _ = std::fs::remove_file(&archive);
+                            let _ = std::fs::remove_file(digest_file(&archive));
+                            return Err("контрольна сума архіву не збігається з GitHub: файл відкинуто, нічого не замінено".into());
+                        }
+                        "Архів цілий, SHA-256 збігається з GitHub"
+                    }
+                    None if from_github => "Архів цілий (ZIP); хеш GitHub для цієї версії недоступний, SHA-256 не звірено",
+                    None => "Архів цілий (ZIP); хеш невідомий, SHA-256 не звірено",
+                };
                 let dir = stage_dir(&t).join("new");
                 let _ = std::fs::remove_dir_all(&dir);
                 let (a2, d2) = (archive.clone(), dir.clone());
                 match tokio::task::spawn_blocking(move || extract(&a2, &d2)).await.map_err(|e| e.to_string())? {
-                    Ok(d) => d,
+                    Ok(d) => (d, note.to_string()),
                     Err(e) => {
                         let _ = std::fs::remove_file(&archive); // наступного разу завантажимо заново
+                        let _ = std::fs::remove_file(digest_file(&archive));
                         return Err(e);
                     }
                 }
             }
         };
-        emit(Ev::Step("verify", "done", "Архів цілий".into()));
+        emit(Ev::Step("verify", "done", verified));
 
         // 4. OBS
         if job.obs_pid != 0 && !job.obs_exe.is_empty() {
@@ -982,5 +1108,67 @@ mod tests {
         assert!(events.lock().unwrap().iter().any(|e| e["key"] == "download" && e["text"].as_str().unwrap_or("").contains("комп'ютера")));
         // поточна версія (v2) теж збереглась — можна повернутись уперед
         assert!(std::fs::read_dir(target.join("data/backups")).unwrap().count() >= 1);
+    }
+
+    fn make_zip(path: &Path, files: &[(&str, &str)]) {
+        let f = std::fs::File::create(path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let o = zip::write::SimpleFileOptions::default();
+        for (n, d) in files {
+            z.start_file(*n, o).unwrap();
+            z.write_all(d.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn archive_ready_checks_content_and_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let p = archive_path(root.path(), "v7.0.0");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // не ZIP
+        std::fs::write(&p, "сміття").unwrap();
+        assert!(!archive_ready(root.path(), "v7.0.0", 0));
+        // ZIP без файлу бота
+        make_zip(&p, &[("readme.txt", "x")]);
+        assert!(!archive_ready(root.path(), "v7.0.0", 0));
+        // нормальний ZIP; розмір має збігатись
+        make_zip(&p, &[(&format!("PipaBobik/{EXE}"), "exe")]);
+        let size = std::fs::metadata(&p).unwrap().len();
+        assert!(archive_ready(root.path(), "v7.0.0", 0) && archive_ready(root.path(), "v7.0.0", size));
+        assert!(!archive_ready(root.path(), "v7.0.0", size + 1));
+        // відомий хеш: збігається — готово, ні — не готово
+        std::fs::write(digest_file(&p), format!("sha256:{}", sha256_file(&p).unwrap())).unwrap();
+        assert!(archive_ready(root.path(), "v7.0.0", size));
+        std::fs::write(digest_file(&p), "sha256:".to_string() + &"0".repeat(64)).unwrap();
+        assert!(!archive_ready(root.path(), "v7.0.0", size));
+    }
+
+    #[test]
+    fn digest_and_safe_paths() {
+        let h = "A".repeat(64);
+        assert_eq!(parse_digest(&format!("sha256:{h}")), Some("a".repeat(64)));
+        assert_eq!(parse_digest("sha1:abc"), None);
+        assert_eq!(parse_digest(""), None);
+        assert!(safe_rel("obs/pipabobik.lua") && safe_rel("a.txt"));
+        assert!(!safe_rel("../x") && !safe_rel("a/../../x") && !safe_rel(r"C:\x") && !safe_rel("/x") && !safe_rel(""));
+    }
+
+    #[tokio::test]
+    async fn job_rejects_archive_with_wrong_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("inst");
+        std::fs::create_dir_all(target.join("data")).unwrap();
+        std::fs::write(target.join(EXE), "v1").unwrap();
+        let a = archive_path(&target, "v9.1.0");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        make_zip(&a, &[(EXE, "v9")]);
+        let job = UpdateJob { target: target.clone(), tag: "v9.1.0".into(), url: "http://127.0.0.1:1/x".into(), sha256: "0".repeat(64), ..Default::default() };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = events.clone();
+        assert!(!run_job(job, reqwest::Client::new(), move |e| ev.lock().unwrap().push(e.json())).await);
+        assert_eq!(std::fs::read_to_string(target.join(EXE)).unwrap(), "v1");
+        assert!(!a.exists(), "архів із чужим хешем має бути видалено");
+        assert!(events.lock().unwrap().iter().any(|e| e["type"] == "fail" && e["text"].as_str().unwrap_or("").contains("контрольна сума")));
     }
 }

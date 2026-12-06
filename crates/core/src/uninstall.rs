@@ -23,11 +23,15 @@ const OWN_FILES: &[&str] = &[
     "README.md",
     "obs/pipabobik.lua",
     "Видалити pipabobik.lnk",
+    OLD_UNINSTALL_SHORTCUT,
 ];
 /// Що лишається, якщо стрімерка хоче зберегти налаштування: їх підхопить наступне встановлення.
 const USER_FILES: &[&str] = &["config.toml", "cookies.txt"];
 const MENU_FOLDER: &str = "pipabobik";
 const UNINSTALL_SHORTCUT: &str = "Видалити pipabobik.lnk";
+/// Назви ліцензійної збірки (pipabot): якщо колись стояла вона, прибираємо, щоб не було дублікатів.
+const OLD_MENU_FOLDER: &str = "pipabot";
+const OLD_UNINSTALL_SHORTCUT: &str = "Видалити pipabot.lnk";
 const REG_KEY: &str = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\PipaBobik";
 
 // ── вікна з питаннями ──
@@ -95,7 +99,7 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// Рядок для PowerShell в одинарних лапках.
-fn ps_str(s: &str) -> String {
+pub(crate) fn ps_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -132,6 +136,8 @@ $exe = {exe}
 $dir = {root}
 $sh = New-Object -ComObject WScript.Shell
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) {menu}
+Remove-Item -Recurse -Force (Join-Path ([Environment]::GetFolderPath('Programs')) {old_menu})
+Remove-Item -Force (Join-Path $dir {old_un})
 New-Item -ItemType Directory -Force -Path $menu | Out-Null
 function Link($path, $arguments, $desc) {{
   $s = $sh.CreateShortcut($path)
@@ -156,6 +162,8 @@ New-ItemProperty -Path $k -Name NoRepair -Value 1 -PropertyType DWord -Force | O
         exe = ps_str(&exe),
         root = ps_str(&root),
         menu = ps_str(MENU_FOLDER),
+        old_menu = ps_str(OLD_MENU_FOLDER),
+        old_un = ps_str(OLD_UNINSTALL_SHORTCUT),
         un = ps_str(UNINSTALL_SHORTCUT),
         key = ps_str(REG_KEY),
         version = ps_str(version),
@@ -171,6 +179,7 @@ pub fn unregister_script(exe: &Path) -> String {
 $exe = {exe}
 $sh = New-Object -ComObject WScript.Shell
 Remove-Item -Recurse -Force (Join-Path ([Environment]::GetFolderPath('Programs')) {menu})
+Remove-Item -Recurse -Force (Join-Path ([Environment]::GetFolderPath('Programs')) {old_menu})
 $desk = [Environment]::GetFolderPath('Desktop')
 Get-ChildItem -Path $desk -Filter '*.lnk' | ForEach-Object {{
   if ($sh.CreateShortcut($_.FullName).TargetPath -eq $exe) {{ Remove-Item -Force $_.FullName }}
@@ -179,6 +188,7 @@ Remove-Item -Recurse -Force -Path {key}
 "#,
         exe = ps_str(&exe.to_string_lossy()),
         menu = ps_str(MENU_FOLDER),
+        old_menu = ps_str(OLD_MENU_FOLDER),
         key = ps_str(REG_KEY),
     )
 }
@@ -243,13 +253,17 @@ pub fn remove_files(root: &Path, keep_data: bool) -> Removal {
     // файли, які поставили оновлення (їх список веде updater)
     let manifest: Vec<String> = std::fs::read_to_string(data.join("update-manifest.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     for rel in OWN_FILES.iter().map(|s| s.to_string()).chain(manifest) {
-        if rel.contains("..") {
+        if !crate::updater::safe_rel(&rel) {
             continue;
         }
         rm_file(&root.join(&rel), &mut r);
     }
     rm_empty(&root.join("obs"));
-    rm_dir(&root.join("bin"), &mut r); // yt-dlp, який бот завантажив сам
+    // yt-dlp і Deno, які бот завантажив сам; чужі файли в bin не чіпаємо, порожню теку прибираємо
+    for f in ["yt-dlp.exe", "deno.exe"] {
+        rm_file(&root.join("bin").join(f), &mut r);
+    }
+    rm_empty(&root.join("bin"));
     if keep_data {
         // службове, що не потрібне наступному встановленню
         for sub in ["update", "backups", "tmp"] {
@@ -389,5 +403,20 @@ mod tests {
         assert!(s.contains(r"$exe = 'C:\Pipa''s\PipaBobik.exe'"));
         assert!(s.contains("'--uninstall'") && s.contains("DisplayVersion -Value '2.0.3'"));
         assert!(unregister_script(Path::new(r"C:\x\PipaBobik.exe")).contains("Remove-Item -Recurse -Force -Path 'HKCU:"));
+    }
+
+    #[test]
+    fn keeps_foreign_files_in_bin_and_ignores_unsafe_manifest_paths() {
+        let d = setup();
+        let r = d.path().join("PipaBobik");
+        std::fs::write(r.join("bin/my-tool.exe"), "x").unwrap();
+        let outside = d.path().join("outside.txt");
+        std::fs::write(&outside, "x").unwrap();
+        let abs = serde_json::to_string(&[outside.to_string_lossy().to_string(), "../outside.txt".to_string()]).unwrap();
+        std::fs::write(r.join("data/update-manifest.json"), abs).unwrap();
+        let res = remove_files(&r, true);
+        assert!(res.failed.is_empty(), "{:?}", res.failed);
+        assert!(r.join("bin/my-tool.exe").exists() && !r.join("bin/yt-dlp.exe").exists());
+        assert!(outside.exists());
     }
 }

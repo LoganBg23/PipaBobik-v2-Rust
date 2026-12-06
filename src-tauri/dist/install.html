@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<title>Встановлення pipabobik</title>
+<style>
+  /* кольори застосунку pipabobik */
+  :root { --night: #1c0716; --surface: #2a0d22; --raised: #3b1531; --line: #4e1f42; --hot: #ff3d9a; --blush: #ffb3d6; --pearl: #fdeaf4; --muted: #c592b2; --ok: #8ff0c8; --bad: #ff8fab; --warn: #ffd27a; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font: 500 13.5px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: var(--pearl);
+    background: radial-gradient(460px 280px at 90% -20%, rgba(255, 61, 154, .25), transparent 70%), var(--night);
+    padding: 22px 24px; display: flex; flex-direction: column; gap: 14px; user-select: none; overflow: hidden;
+  }
+  h1 { font-size: 19px; font-weight: 700; color: var(--blush); }
+  h1 b { color: var(--hot); }
+  .sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+  ul, ol { list-style: none; display: grid; gap: 8px; }
+  /* вступний екран */
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; display: grid; gap: 10px; }
+  .card li { display: grid; grid-template-columns: 22px 1fr; gap: 10px; align-items: start; }
+  .card li span.e { font-size: 16px; line-height: 1.2; }
+  .card li small { display: block; color: var(--muted); font-size: 12px; }
+  .note { color: var(--muted); font-size: 12px; }
+  /* кроки */
+  li.step { display: grid; grid-template-columns: 20px 1fr; gap: 9px; align-items: start; color: var(--muted); }
+  li.step .t { min-width: 0; }
+  li.step .t small { display: block; font-size: 12px; color: var(--muted); opacity: .85; }
+  li.step .i { width: 18px; height: 18px; margin-top: 1px; border-radius: 50%; border: 2px solid var(--line); display: grid; place-items: center; font-size: 11px; font-weight: 800; }
+  li.step.active { color: var(--pearl); }
+  li.step.active .i { border-color: var(--hot); border-top-color: transparent; animation: spin .8s linear infinite; }
+  li.step.done { color: var(--pearl); }
+  li.step.done .i { border-color: var(--ok); background: var(--ok); color: var(--night); }
+  li.step.done .i::after { content: "✓"; }
+  li.step.skip .i { border-style: dashed; }
+  li.step.skip .i::after { content: "–"; }
+  li.step.warn { color: var(--pearl); }
+  li.step.warn .i { border-color: var(--warn); background: var(--warn); color: var(--night); }
+  li.step.warn .i::after { content: "?"; }
+  li.step.fail { color: var(--bad); }
+  li.step.fail .i { border-color: var(--bad); background: var(--bad); color: var(--night); }
+  li.step.fail .i::after { content: "!"; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .end { margin-top: auto; display: flex; align-items: center; gap: 12px; }
+  .end p { flex: 1; font-weight: 700; }
+  .end p.ok { color: var(--ok); }
+  .end p.bad { color: var(--bad); }
+  button { font: inherit; font-weight: 700; color: #fff; background: var(--hot); border: 0; border-radius: 12px; padding: 9px 20px; cursor: pointer; }
+  button:hover { filter: brightness(1.08); }
+  button:focus-visible { outline: 2px solid var(--blush); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+  @media (prefers-reduced-motion: reduce) { li.step.active .i { animation: none; border-top-color: var(--hot); } }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Встановлення pipa<b>bobik</b></h1>
+    <div class="sub" id="sub">Музика з чату Twitch у ваш стрім. Усе потрібне встановиться само.</div>
+  </header>
+
+  <section id="intro" style="display:grid;gap:14px">
+    <ul class="card">
+      <li><span class="e">🎧</span><span>Програвач mpv<small>відтворює музику, OBS захоплює її звук</small></span></li>
+      <li><span class="e">🦕</span><span>Deno<small>потрібен, щоб YouTube віддавав звук без помилок</small></span></li>
+      <li><span class="e">⬇️</span><span>yt-dlp<small>дістає звук із YouTube Music</small></span></li>
+      <li><span class="e">🖥️</span><span>Ярлики<small>на робочому столі й у меню «Пуск»</small></span></li>
+    </ul>
+    <p class="note">Потрібен інтернет. Якщо щось із цього вже встановлено, цей крок пропускається. Windows може запитати дозвіл — погоджуйтесь.</p>
+  </section>
+
+  <ol id="steps" hidden>
+    <li class="step" data-k="mpv"><span class="i"></span><span class="t">Програвач mpv<small></small></span></li>
+    <li class="step" data-k="deno"><span class="i"></span><span class="t">Deno<small></small></span></li>
+    <li class="step" data-k="ytdlp"><span class="i"></span><span class="t">yt-dlp<small></small></span></li>
+    <li class="step" data-k="shortcut"><span class="i"></span><span class="t">Ярлики<small></small></span></li>
+  </ol>
+
+  <div class="end">
+    <p id="result" role="status" aria-live="polite"></p>
+    <button id="start">Встановити</button>
+    <button id="close" hidden>Закрити</button>
+  </div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const li = (k) => document.querySelector(`li[data-k="${k}"]`);
+  const go = (cmd) => { location.href = "https://pipabobik-window.invalid/" + cmd; };
+  // події приходять із PipaBobik.exe (webview.eval)
+  window.upd = (ev) => {
+    $("intro").hidden = true;
+    $("steps").hidden = false;
+    $("start").hidden = true;
+    if (ev.type === "step") {
+      const el = li(ev.key);
+      if (!el) return;
+      el.className = "step " + ev.state;
+      el.querySelector("small").textContent = ev.text || "";
+    } else if (ev.type === "done" || ev.type === "fail") {
+      const r = $("result");
+      r.textContent = ev.text;
+      r.className = ev.type === "done" ? "ok" : "bad";
+      document.querySelectorAll("li.step.active").forEach((x) => { x.className = "step " + (ev.type === "done" ? "done" : "fail"); });
+      if (ev.type === "fail") { $("close").hidden = false; $("close").focus(); }
+    }
+  };
+  $("start").onclick = () => { $("start").disabled = true; go("start"); };
+  $("close").onclick = () => go("close");
+  $("start").focus();
+  // сторінка готова — просимо надіслати все, що вже сталося
+  addEventListener("load", () => go("ready"));
+</script>
+</body>
+</html>

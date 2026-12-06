@@ -152,7 +152,7 @@
   setInterval(tick, 1000);
 
   const connect = () => {
-    const es = new EventSource("/api/events");
+    const es = new EventSource("/api/events?key=" + encodeURIComponent(key));
     es.onmessage = (e) => apply(JSON.parse(e.data));
     es.onerror = () => { es.close(); setTimeout(connect, 2000); };
   };

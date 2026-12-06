@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -77,12 +78,22 @@ fn err(status: StatusCode, text: impl Into<String>) -> Response {
     (status, Json(json!({"error": text.into()}))).into_response()
 }
 
+/// Збій запису config.toml: 500 з текстом (а не мовчазне `{"ok": true}`).
+fn save_failed(e: impl std::fmt::Display) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, format!("Не вдалося зберегти config.toml: {e}"))
+}
+
 fn body(b: &Bytes) -> Value {
     serde_json::from_slice(b).unwrap_or_else(|_| json!({}))
 }
 
 fn authorized(bot: &Bot, h: &HeaderMap) -> bool {
     h.get("X-Pipabobik-Key").and_then(|v| v.to_str().ok()) == Some(bot.key.as_str())
+}
+
+/// Ключ з заголовка або (для `EventSource`, що не вміє заголовків) із `?key=`.
+fn authorized_or_query(bot: &Bot, h: &HeaderMap, q: Option<&str>) -> bool {
+    authorized(bot, h) || q == Some(bot.key.as_str())
 }
 
 macro_rules! guard {
@@ -130,7 +141,60 @@ pub fn router(bot: Arc<Bot>) -> Router {
         .route("/api/control", axum::routing::post(api_control))
         .route("/auth", get(auth_start))
         .route("/auth/callback", get(auth_callback))
+        .layer(axum::middleware::from_fn(host_guard))
         .with_state(bot)
+}
+
+/// Чи `authority` (`Host` або частина `Origin` після схеми) — це локальна адреса: localhost, 127.0.0.1 чи [::1],
+/// за потреби з числовим портом. Усе інше (зокрема чужий домен, що після DNS rebinding вказує на 127.0.0.1) — ні.
+fn local_authority(a: &str) -> bool {
+    let a = a.trim().to_ascii_lowercase();
+    let (host, port) = if a.starts_with('[') {
+        match a.find(']') {
+            Some(i) => (&a[..=i], &a[i + 1..]),
+            None => return false,
+        }
+    } else {
+        match a.find(':') {
+            Some(i) => (&a[..i], &a[i..]),
+            None => (&a[..], ""),
+        }
+    };
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+        return false;
+    }
+    match port {
+        "" => true,
+        p => p.strip_prefix(':').is_some_and(|d| !d.is_empty() && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit())),
+    }
+}
+
+/// `Origin` має вигляд `http://<локальна адреса>`; `null` і будь-що інше — чуже.
+fn local_origin(o: &str) -> bool {
+    o.trim().strip_prefix("http://").is_some_and(local_authority)
+}
+
+/// Захист від DNS rebinding і чужих сайтів: приймаємо лише запити з локальним `Host` (і `Origin`, якщо він є).
+/// До всіх відповідей додаються захисні заголовки (M-45).
+async fn host_guard(req: Request, next: Next) -> Response {
+    let h = req.headers();
+    let host_ok = match h.get(header::HOST) {
+        Some(v) => v.to_str().is_ok_and(local_authority),
+        None => req.uri().authority().is_some_and(|a| local_authority(a.as_str())),
+    };
+    let origin_ok = h.get(header::ORIGIN).is_none_or(|v| v.to_str().is_ok_and(local_origin));
+    let mut resp = if host_ok && origin_ok {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "Заборонено: запит не з локальної адреси").into_response()
+    };
+    let hs = resp.headers_mut();
+    hs.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    hs.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    hs.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    // лише заборона вбудовування на чужих сайтах: повний CSP зламав би inline-скрипти сторінок
+    hs.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'self'"));
+    resp
 }
 
 // ── шрифти й обкладинки для віджета ──
@@ -151,14 +215,62 @@ pub fn cover_allowed(url: &str) -> bool {
 type CoverCache = std::sync::Mutex<std::collections::VecDeque<(String, String, Bytes)>>;
 static COVERS: Lazy<CoverCache> = Lazy::new(Default::default);
 
+/// Найбільша обкладинка, яку проксі готовий прочитати (байти рахуються по потоку, а не за `Content-Length`).
+const COVER_MAX: usize = 3_000_000;
+
+/// Окремий клієнт: редіректи йдуть лише на дозволені хости й не більше трьох разів.
+static COVER_HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::custom(|a| if a.previous().len() >= 3 || !cover_allowed(a.url().as_str()) { a.stop() } else { a.follow() }))
+        .build()
+        .expect("http")
+});
+
+/// Лише растрові формати: SVG зсередини нашого походження міг би виконати скрипт.
+fn cover_type(ct: &str) -> Option<&'static str> {
+    match ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/webp" => Some("image/webp"),
+        "image/gif" => Some("image/gif"),
+        "image/avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct CoverQ {
     u: String,
 }
 
+/// Завантажує обкладинку з обмеженням розміру потоку.
+async fn fetch_cover(url: &str) -> Result<(String, Bytes), StatusCode> {
+    let mut r = COVER_HTTP.get(url).timeout(Duration::from_secs(10)).send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if r.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !r.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let ct = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg");
+    let ct = cover_type(ct).ok_or(StatusCode::BAD_GATEWAY)?;
+    if r.content_length().unwrap_or(0) > COVER_MAX as u64 {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+        if buf.len() + chunk.len() > COVER_MAX {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((ct.to_string(), Bytes::from(buf)))
+}
+
 /// Обкладинка через бота: віджет може прочитати з неї колір (браузер не дає читати картинки з чужих сайтів).
 /// Лише в пам'яті, останні 40 штук; на диск нічого не пишеться.
-async fn cover(State(bot): S, Query(q): Query<CoverQ>) -> Response {
+async fn cover(Query(q): Query<CoverQ>) -> Response {
     if !cover_allowed(&q.u) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -166,16 +278,10 @@ async fn cover(State(bot): S, Query(q): Query<CoverQ>) -> Response {
     let (ct, data) = match hit {
         Some(h) => h,
         None => {
-            let r = match bot.http.get(&q.u).timeout(Duration::from_secs(10)).send().await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => return StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY).into_response(),
-                Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            let (ct, data) = match fetch_cover(&q.u).await {
+                Ok(x) => x,
+                Err(st) => return st.into_response(),
             };
-            let ct = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg").to_string();
-            if !ct.starts_with("image/") || r.content_length().unwrap_or(0) > 3_000_000 {
-                return StatusCode::BAD_GATEWAY.into_response();
-            }
-            let Ok(data) = r.bytes().await else { return StatusCode::BAD_GATEWAY.into_response() };
             let mut c = COVERS.lock().unwrap();
             c.push_back((q.u.clone(), ct.clone(), data.clone()));
             while c.len() > 40 {
@@ -269,16 +375,32 @@ async fn ui_song(State(bot): S, Query(q): Query<KeyQ>, h: HeaderMap) -> Response
 }
 
 // ── стан ──
-async fn api_state(State(bot): S) -> Response {
-    ([(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], Json(bot.payload())).into_response()
+/// Те, що бачить віджет в OBS без ключа: без стану підключень, помилок і оновлення (там бувають шляхи й акаунти).
+fn state_payload(bot: &Bot, full: bool) -> Value {
+    let mut p = bot.payload();
+    if !full {
+        if let Some(o) = p.as_object_mut() {
+            for k in ["health", "errors", "update"] {
+                o.remove(k);
+            }
+        }
+    }
+    p
 }
 
-async fn api_events(State(bot): S) -> Response {
+/// Ключ можна передати в `?key=`: `EventSource` не вміє надсилати заголовки.
+async fn api_state(State(bot): S, h: HeaderMap, Query(q): Query<KeyQ>) -> Response {
+    let full = authorized_or_query(&bot, &h, q.key.as_deref());
+    Json(state_payload(&bot, full)).into_response()
+}
+
+async fn api_events(State(bot): S, h: HeaderMap, Query(q): Query<KeyQ>) -> Response {
+    let full = authorized_or_query(&bot, &h, q.key.as_deref());
     let mut rx = bot.jukebox.subscribe();
     let b = bot.clone();
     let stream = async_stream::stream! {
         rx.borrow_and_update();
-        yield Ok::<Event, Infallible>(Event::default().data(b.payload().to_string()));
+        yield Ok::<Event, Infallible>(Event::default().data(state_payload(&b, full).to_string()));
         loop {
             if rx.changed().await.is_err() {
                 break;
@@ -286,11 +408,11 @@ async fn api_events(State(bot): S) -> Response {
             // кілька змін підряд (наприклад, кінець треку й початок наступного) — одне повідомлення
             tokio::time::sleep(Duration::from_millis(40)).await;
             rx.borrow_and_update();
-            yield Ok(Event::default().data(b.payload().to_string()));
+            yield Ok(Event::default().data(state_payload(&b, full).to_string()));
         }
     };
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"));
-    ([(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"), (header::CACHE_CONTROL, "no-cache")], sse).into_response()
+    ([(header::CACHE_CONTROL, "no-cache")], sse).into_response()
 }
 
 // ── сторінки ──
@@ -401,7 +523,13 @@ async fn api_control(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
             }
         }
         "remove" => {
-            jb.remove_at(idx("index"));
+            // з відомим video_id видаляємо лише якщо на цьому місці досі той самий трек (черга могла зсунутись) (B-08)
+            let vid = as_str(&d["video_id"]);
+            if vid.is_empty() {
+                jb.remove_at(idx("index"));
+            } else if jb.remove_at_checked(idx("index"), &vid).is_none() {
+                return err(StatusCode::CONFLICT, "Черга щойно змінилась, спробуйте ще раз");
+            }
         }
         "up" => jb.move_up(idx("index")),
         "move" => jb.move_to(idx("index"), idx("to")),
@@ -599,6 +727,10 @@ async fn api_settings_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
         }
     }
     if !updates.is_empty() {
+        // спершу диск: якщо запис не вдався, у пам'яті теж нічого не змінюємо, а людина бачить помилку
+        if let Err(e) = bot.save_config(&updates) {
+            return save_failed(e);
+        }
         // застосовується одразу — ту саму конфігурацію читають черга й команди
         {
             let mut cfg = bot.cfg.write().unwrap();
@@ -608,7 +740,6 @@ async fn api_settings_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
                 }
             }
         }
-        bot.save_config(&updates);
         bot.apply_settings(&updates);
     }
     Json(json!({"ok": true})).into_response()
@@ -734,12 +865,13 @@ fn theme_name(theme: &str, title: &str) -> String {
     full.chars().take(60).collect()
 }
 
-fn set_shuffle(bot: &Bot, v: bool) {
-    bot.cfg.write().unwrap().set("google", "fallback_shuffle", json!(v));
+fn set_shuffle(bot: &Bot, v: bool) -> anyhow::Result<()> {
     let mut m = Map::new();
     m.insert("fallback_shuffle".into(), json!(v));
-    bot.save_config(&[("google".into(), m)]);
+    bot.save_config(&[("google".into(), m)])?;
+    bot.cfg.write().unwrap().set("google", "fallback_shuffle", json!(v));
     bot.jukebox.reset_fallback(); // перемішаємо заново з наступного фонового треку
+    Ok(())
 }
 
 async fn api_playlists_get(State(bot): S, h: HeaderMap) -> Response {
@@ -747,11 +879,11 @@ async fn api_playlists_get(State(bot): S, h: HeaderMap) -> Response {
     Json(playlists_payload(&bot)).into_response()
 }
 
-async fn select_playlist(bot: &Arc<Bot>, pid: &str) {
-    bot.cfg.write().unwrap().set("google", "fallback_playlist", json!(pid));
+async fn select_playlist(bot: &Arc<Bot>, pid: &str) -> anyhow::Result<()> {
     let mut m = Map::new();
     m.insert("fallback_playlist".into(), json!(pid));
-    bot.save_config(&[("google".into(), m)]);
+    bot.save_config(&[("google".into(), m)])?;
+    bot.cfg.write().unwrap().set("google", "fallback_playlist", json!(pid));
     let jb = &bot.jukebox;
     jb.reset_fallback();
     if let Some((id, t)) = jb.now() {
@@ -761,6 +893,7 @@ async fn select_playlist(bot: &Arc<Bot>, pid: &str) {
     }
     jb.wake();
     jb.changed();
+    Ok(())
 }
 
 async fn api_playlists_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
@@ -781,7 +914,9 @@ async fn api_playlists_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
             }
             bot.playlists.lock().unwrap().add(&pid, &name);
             if truthy(&d["select"]) {
-                select_playlist(&bot, &pid).await;
+                if let Err(e) = select_playlist(&bot, &pid).await {
+                    return save_failed(e);
+                }
             }
         }
         "select" => {
@@ -789,7 +924,9 @@ async fn api_playlists_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
             if !pid.is_empty() && bot.playlists.lock().unwrap().get(&pid).is_none() {
                 return err(StatusCode::BAD_REQUEST, "Такого плейлиста немає в списку");
             }
-            select_playlist(&bot, &pid).await;
+            if let Err(e) = select_playlist(&bot, &pid).await {
+                return save_failed(e);
+            }
         }
         "remove" => {
             let pid = as_str(&d["id"]);
@@ -800,7 +937,9 @@ async fn api_playlists_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
             };
             let active = playlist_id(&bot.cfg.read().unwrap().str("google", "fallback_playlist"));
             if active.as_deref() == Some(pid.as_str()) {
-                select_playlist(&bot, &next).await;
+                if let Err(e) = select_playlist(&bot, &next).await {
+                    return save_failed(e);
+                }
             }
         }
         "rename" => {
@@ -819,21 +958,29 @@ async fn api_playlists_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
             };
             let name = theme_name(&q, &first.title);
             bot.playlists.lock().unwrap().add(&first.id, &name);
-            set_shuffle(&bot, true);
+            if let Err(e) = set_shuffle(&bot, true) {
+                return save_failed(e);
+            }
             {
-                bot.cfg.write().unwrap().set("google", "fallback_theme", json!(q));
                 let mut m = Map::new();
                 m.insert("fallback_theme".into(), json!(q));
-                bot.save_config(&[("google".into(), m)]);
+                if let Err(e) = bot.save_config(&[("google".into(), m)]) {
+                    return save_failed(e);
+                }
+                bot.cfg.write().unwrap().set("google", "fallback_theme", json!(q));
             }
-            select_playlist(&bot, &first.id).await;
+            if let Err(e) = select_playlist(&bot, &first.id).await {
+                return save_failed(e);
+            }
             tracing::info!("Тема фонової музики «{q}»: {} ({})", first.title, first.id);
             let mut out = playlists_payload(&bot);
             out["found"] = json!({"query": q, "items": found});
             return Json(out).into_response();
         }
         "shuffle" => {
-            set_shuffle(&bot, truthy(&d["value"]));
+            if let Err(e) = set_shuffle(&bot, truthy(&d["value"])) {
+                return save_failed(e);
+            }
         }
         _ => return err(StatusCode::BAD_REQUEST, "unknown action"),
     }
@@ -961,13 +1108,15 @@ async fn api_messages_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
         upd.insert(k.clone(), json!(t));
     }
     if !upd.is_empty() {
+        if let Err(e) = bot.save_config(&[("messages".into(), upd.clone())]) {
+            return save_failed(e);
+        }
         {
             let mut cfg = bot.cfg.write().unwrap();
             for (k, v) in &upd {
                 cfg.set("messages", k, v.clone());
             }
         }
-        bot.save_config(&[("messages".into(), upd)]);
         tracing::info!("Тексти повідомлень змінено з застосунку");
     }
     Json(messages_payload(&bot)).into_response()
@@ -1081,9 +1230,34 @@ async fn api_access_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
         }
     }
 
-    // усе перевірено — застосовуємо одразу і зберігаємо в config.toml
+    // усе перевірено — спершу зберігаємо в config.toml (збій = помилка, у пам'яті нічого не міняється), потім застосовуємо
     let mut updates: Vec<(String, Map<String, Value>)> = Vec::new();
     let changed_names: Map<String, Value> = new_names.iter().zip(cur_names.iter()).filter(|(n, c)| n.1 != c.1).map(|(n, _)| (n.0.clone(), json!(n.1))).collect();
+    if !help_upd.is_empty() {
+        updates.push(("help".into(), help_upd.clone()));
+    }
+    if !changed_names.is_empty() {
+        updates.push(("commands".into(), changed_names.clone()));
+    }
+    if !new_perms.is_empty() {
+        updates.push(("permissions".into(), new_perms.clone()));
+    }
+    if !rules_upd.is_empty() {
+        updates.push(("rules".into(), rules_upd.clone()));
+    }
+    for (role, cur) in &role_upd {
+        updates.push((format!("limits.{role}"), cur.as_object().cloned().unwrap_or_default()));
+    }
+    if let Some(hl) = &helpers {
+        let mut m = Map::new();
+        m.insert("helpers".into(), json!(hl));
+        updates.push(("twitch".into(), m));
+    }
+    if !updates.is_empty() {
+        if let Err(e) = bot.save_config(&updates) {
+            return save_failed(e);
+        }
+    }
     {
         let mut cfg = bot.cfg.write().unwrap();
         for (k, v) in &changed_names {
@@ -1105,28 +1279,7 @@ async fn api_access_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
             cfg.set("help", k, v.clone());
         }
     }
-    if !help_upd.is_empty() {
-        updates.push(("help".into(), help_upd));
-    }
-    if !changed_names.is_empty() {
-        updates.push(("commands".into(), changed_names.clone()));
-    }
-    if !new_perms.is_empty() {
-        updates.push(("permissions".into(), new_perms));
-    }
-    if !rules_upd.is_empty() {
-        updates.push(("rules".into(), rules_upd));
-    }
-    for (role, cur) in role_upd {
-        updates.push((format!("limits.{role}"), cur.as_object().cloned().unwrap_or_default()));
-    }
-    if let Some(hl) = helpers {
-        let mut m = Map::new();
-        m.insert("helpers".into(), json!(hl));
-        updates.push(("twitch".into(), m));
-    }
     if !updates.is_empty() {
-        bot.save_config(&updates);
         if !changed_names.is_empty() {
             bot.commands.rebuild();
         }
@@ -1190,6 +1343,10 @@ async fn api_setup_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
     g.insert("cookies_from_browser".into(), json!(browser));
     g.insert("fallback_playlist".into(), json!(fallback));
     let updates = vec![("twitch".to_string(), tw), ("google".to_string(), g)];
+    // не вдалося записати — бота не перезапускаємо: новий екземпляр стартував би без введених каналу й секрету
+    if let Err(e) = bot.save_config(&updates) {
+        return save_failed(e);
+    }
     {
         let mut cfg = bot.cfg.write().unwrap();
         for (sec, m) in &updates {
@@ -1198,7 +1355,6 @@ async fn api_setup_set(State(bot): S, h: HeaderMap, b: Bytes) -> Response {
             }
         }
     }
-    bot.save_config(&updates);
     if let Some(pid) = playlist_id(&fallback) {
         if pid != LIKED {
             bot.playlists.lock().unwrap().add(&pid, "Мій плейлист");
@@ -1256,5 +1412,36 @@ pub async fn serve(bot: Arc<Bot>, listener: tokio::net::TcpListener, shutdown: i
     let app = router(bot);
     if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown).await {
         tracing::error!("Сервер застосунку зупинився: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_and_origin_must_be_local() {
+        for ok in ["localhost", "localhost:17777", "127.0.0.1:17777", "[::1]:17777", "LocalHost:80", "127.0.0.1"] {
+            assert!(local_authority(ok), "{ok}");
+        }
+        for bad in ["evil.example:17777", "localhost.evil.com", "127.0.0.1.evil.com:1", "127.0.0.1:", "127.0.0.1:abc", "127.0.0.1:1:2", "[::1", "evil.com#localhost", "", "0.0.0.0:17777"] {
+            assert!(!local_authority(bad), "{bad}");
+        }
+        assert!(local_origin("http://localhost:17777"));
+        assert!(local_origin("http://127.0.0.1:17777"));
+        assert!(!local_origin("null"));
+        assert!(!local_origin("https://evil.com"));
+        assert!(!local_origin("http://evil.com:17777"));
+        assert!(!local_origin("http://localhost@evil.com"));
+    }
+
+    #[test]
+    fn cover_only_raster_images_from_allowed_hosts() {
+        assert!(cover_allowed("https://i.ytimg.com/vi/x/mqdefault.jpg"));
+        assert!(!cover_allowed("http://i.ytimg.com/x.jpg"));
+        assert!(!cover_allowed("https://ytimg.com.evil.com/x.jpg"));
+        assert_eq!(cover_type("image/JPEG; charset=x"), Some("image/jpeg"));
+        assert_eq!(cover_type("image/svg+xml"), None);
+        assert_eq!(cover_type("text/html"), None);
     }
 }

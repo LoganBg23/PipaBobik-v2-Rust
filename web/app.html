@@ -1213,7 +1213,7 @@
       return row(t, `<span class="eta">${eta}</span>
         ${i ? `<button class="btn sm hov" data-q="next" data-i="${i}" title="Зіграти наступним">Наступним</button>` : ""}
         ${banBtn(t)}
-        <button class="sq hov" data-q="remove" data-i="${i}" title="Прибрати з черги" aria-label="Прибрати з черги">${xIcon}</button>`)
+        <button class="sq hov" data-q="remove" data-i="${i}" data-v="${esc(t.video_id || "")}" title="Прибрати з черги" aria-label="Прибрати з черги">${xIcon}</button>`)
         .replace('<li class="row">', `<li class="row q" tabindex="0" data-qi="${i}" aria-label="${esc(t.title)}, №${i + 1} у черзі" title="Перетягніть, щоб переставити (або Alt+↑/↓)">`);
     }).join("")
       : n ? `<li class="empty" style="padding:14px 12px">Далі поки нічого — замовляйте в чаті або через пошук вище.</li>`
@@ -1321,7 +1321,7 @@
 
   let offlineTimer = null;
   const connect = () => {
-    const es = new EventSource("/api/events");
+    const es = new EventSource("/api/events?key=" + encodeURIComponent(key));
     es.onmessage = (e) => { clearTimeout(offlineTimer); offlineTimer = null; apply(JSON.parse(e.data)); };
     es.onerror = () => {
       es.close();
@@ -1414,7 +1414,7 @@
 
   document.body.addEventListener("click", async (e) => {
     const q = e.target.closest("[data-q]");
-    if (q) return control(q.dataset.q === "next" ? "next" : "remove", { index: +q.dataset.i }).then(() => q.dataset.q === "next" && toast("Заграє наступним"));
+    if (q) return control(q.dataset.q === "next" ? "next" : "remove", { index: +q.dataset.i, video_id: q.dataset.v }).then(() => q.dataset.q === "next" && toast("Заграє наступним"));
     const lk = e.target.closest("[data-like]");
     if (lk) {
       const want = lk.dataset.liked !== "1";

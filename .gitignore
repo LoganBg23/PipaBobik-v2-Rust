@@ -6,3 +6,4 @@ cookies.txt
 *.log
 .pipabobik-version
 src-tauri/gen/
+

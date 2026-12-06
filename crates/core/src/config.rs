@@ -110,6 +110,10 @@ fn merge(base: &mut Value, over: &Value) {
             for (k, v) in o {
                 match b.get_mut(k) {
                     Some(bv) if bv.is_object() && v.is_object() => merge(bv, v),
+                    // `twitch = "x"` замість таблиці: лишаємо типову секцію, щоб далі не було panic
+                    Some(bv) if bv.is_object() => {
+                        tracing::warn!("config.toml: «{k}» має бути таблицею [{k}], значення ігнорується");
+                    }
                     _ => {
                         b.insert(k.clone(), v.clone());
                     }
@@ -156,12 +160,26 @@ fn toml_to_json(v: &toml::Value) -> Value {
     }
 }
 
+/// Помилка розбору TOML без цитування рядка з файлу: у ньому може бути `client_secret`,
+/// а текст помилки потрапляє в журнал і на екран. Лишаємо лише опис, рядок і колонку.
+fn syntax_error(text: &str, message: &str, span: Option<std::ops::Range<usize>>) -> anyhow::Error {
+    match span {
+        Some(r) => {
+            let before = text.as_bytes().get(..r.start).unwrap_or_default();
+            let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+            let col = before.iter().rev().take_while(|&&b| b != b'\n').count() + 1;
+            anyhow::anyhow!("config.toml: помилка в рядку {line}, колонка {col}: {message}")
+        }
+        None => anyhow::anyhow!("config.toml: {message}"),
+    }
+}
+
 pub fn load_config(path: &Path) -> anyhow::Result<Config> {
     let mut raw = defaults();
     let mut data = json!({});
     if path.exists() {
         let text = std::fs::read_to_string(path)?;
-        let parsed: toml::Value = toml::from_str(&text).map_err(|e| anyhow::anyhow!("config.toml: {e}"))?;
+        let parsed: toml::Value = toml::from_str(&text).map_err(|e| syntax_error(&text, e.message(), e.span()))?;
         data = toml_to_json(&parsed);
         merge(&mut raw, &data);
     }
@@ -228,8 +246,17 @@ fn to_value(v: &Value) -> toml_edit::Value {
 /// Записує значення в config.toml, зберігаючи коментарі й порядок.
 /// `sections` — пари (секція, {ключ: значення}); секція може бути вкладеною: "limits.subs".
 pub fn set_values(path: &Path, sections: &[(&str, Value)]) -> anyhow::Result<()> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    // read-modify-write має йти по одному: інакше паралельні збереження гублять оновлення
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // відсутній файл — нормально (створимо), будь-яка інша помилка читання — стоп, нічого не пишемо
+    let (text, existed) = match std::fs::read_to_string(path) {
+        Ok(t) => (t, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(e) => return Err(anyhow::anyhow!("не вдалося прочитати {}: {e}. Налаштування не збережено, файл не змінено", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| syntax_error(&text, e.message(), e.span()))?;
     for (sec, vals) in sections {
         let mut table = doc.as_table_mut();
         for part in sec.split('.') {
@@ -242,13 +269,24 @@ pub fn set_values(path: &Path, sections: &[(&str, Value)]) -> anyhow::Result<()>
         }
         if let Some(obj) = vals.as_object() {
             for (k, v) in obj {
-                table[k.as_str()] = to_item(v);
+                // зберігаємо коментар у кінці рядка й відступи старого значення
+                let mut item = to_item(v);
+                if let (Some(old), Some(new)) = (table.get(k.as_str()).and_then(|i| i.as_value()), item.as_value_mut()) {
+                    *new.decor_mut() = old.decor().clone();
+                }
+                table[k.as_str()] = item;
             }
         }
     }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, doc.to_string())?;
-    std::fs::rename(&tmp, path)?;
+    if existed {
+        // копія попереднього стану; збій копії не має блокувати збереження налаштувань
+        let mut name = path.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+        name.push(".bak");
+        if let Err(e) = std::fs::write(path.with_file_name(name), text.as_bytes()) {
+            tracing::warn!("не вдалося зробити резервну копію config.toml: {e}");
+        }
+    }
+    crate::fsutil::atomic_write(path, doc.to_string().as_bytes())?;
     Ok(())
 }
 
@@ -273,5 +311,48 @@ mod tests {
         assert_eq!(c.raw["limits"]["subs"]["max_per_user"], json!(5));
         assert_eq!(c.int("rules", "cooldown"), 60);
         assert!(std::fs::read_to_string(&p).unwrap().contains("# мій конфіг"));
+    }
+
+    #[test]
+    fn unreadable_config_is_not_overwritten_and_backup_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, [b'[', b't', b']', b'\n', 0xFF, 0xFE]).unwrap();
+        assert!(set_values(&p, &[("rules", json!({"cooldown": 1}))]).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), vec![b'[', b't', b']', b'\n', 0xFF, 0xFE]);
+
+        let p = dir.path().join("ok.toml");
+        std::fs::write(&p, "[rules]\ncooldown = 30 # сек\n").unwrap();
+        set_values(&p, &[("rules", json!({"cooldown": 45}))]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("ok.toml.bak")).unwrap(), "[rules]\ncooldown = 30 # сек\n");
+        assert!(std::fs::read_to_string(&p).unwrap().contains("cooldown = 45 # сек"));
+    }
+
+    #[test]
+    fn missing_config_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        set_values(&p, &[("rules", json!({"cooldown": 7}))]).unwrap();
+        assert_eq!(load_config(&p).unwrap().int("rules", "cooldown"), 7);
+    }
+
+    #[test]
+    fn section_that_is_not_a_table_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "twitch = \"x\"\nrules = 5\n").unwrap();
+        let c = load_config(&p).unwrap();
+        assert_eq!(c.str("twitch", "channel"), "");
+        assert_eq!(c.int("rules", "cooldown"), 30);
+        assert!(set_values(&p, &[("twitch", json!({"channel": "a"}))]).is_err());
+    }
+
+    #[test]
+    fn parse_error_has_line_but_no_source_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[twitch]\nclient_secret = \"TOPSECRET\"x\n").unwrap();
+        let e = load_config(&p).err().unwrap().to_string();
+        assert!(e.contains("рядку 2") && !e.contains("TOPSECRET"), "{e}");
     }
 }

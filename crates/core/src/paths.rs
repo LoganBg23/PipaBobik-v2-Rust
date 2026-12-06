@@ -1,15 +1,20 @@
 //! Де лежать файли бота: папка з PipaBobik.exe, data/, config.toml.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use once_cell::sync::Lazy;
-
-pub static ROOT: Lazy<PathBuf> = Lazy::new(find_root);
+/// Кеш кореня: (значення PIPABOBIK_ROOT, з яким його обчислено; корінь).
+/// У продакшені змінна не змінюється, тож корінь рахується один раз. Тести можуть міняти змінну
+/// між запусками: тоді корінь перераховується (старе значення «витікає», це кілька байтів).
+static CACHE: Mutex<Option<(Option<OsString>, &'static Path)>> = Mutex::new(None);
 
 fn find_root() -> PathBuf {
-    if let Ok(p) = std::env::var("PIPABOBIK_ROOT") {
+    if let Some(p) = std::env::var_os("PIPABOBIK_ROOT") {
         if !p.is_empty() {
-            return PathBuf::from(p);
+            let p = PathBuf::from(p);
+            // відносний шлях прив'язуємо до поточної теки: бот при перезапуску змінює cwd
+            return std::path::absolute(&p).unwrap_or(p);
         }
     }
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
@@ -27,18 +32,29 @@ fn find_root() -> PathBuf {
     exe_dir.unwrap_or(cwd)
 }
 
+/// Корінь бота. Рахується один раз; перераховується лише якщо змінилась змінна PIPABOBIK_ROOT.
 pub fn root() -> &'static Path {
-    &ROOT
+    let env = std::env::var_os("PIPABOBIK_ROOT");
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((e, r)) = &*cache {
+        if *e == env {
+            return r;
+        }
+    }
+    let r: &'static Path = Box::leak(find_root().into_boxed_path());
+    *cache = Some((env, r));
+    r
 }
+
 pub fn data_dir() -> PathBuf {
-    ROOT.join("data")
+    root().join("data")
 }
 pub fn config_path() -> PathBuf {
-    ROOT.join("config.toml")
+    root().join("config.toml")
 }
 /// Сюди бот кладе yt-dlp.exe, якщо його немає в системі.
 pub fn bin_dir() -> PathBuf {
-    ROOT.join("bin")
+    root().join("bin")
 }
 /// Позначка «бот перезапускається»: поки вона свіжа, вікно застосунку не закривається.
 pub fn restart_mark() -> PathBuf {

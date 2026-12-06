@@ -134,14 +134,14 @@
       <li><span class="n">${i + 1}</span>
         <div style="min-width:0"><div class="t">${esc(t.title)}</div><div class="a">${esc(t.artist)} · @${esc(t.requested_by)}</div></div>
         <button data-up="${i}" title="Вище" aria-label="Підняти вище" ${i === 0 ? "disabled" : ""}>↑</button>
-        <button data-rm="${i}" title="Прибрати" aria-label="Прибрати з черги">✕</button></li>`).join("")
+        <button data-rm="${i}" data-v="${esc(t.video_id || "")}" title="Прибрати" aria-label="Прибрати з черги">✕</button></li>`).join("")
       : `<div class="empty">Черга порожня. Глядачі замовляють командою в чаті.</div>`;
-    document.querySelectorAll("[data-rm]").forEach(b => b.onclick = () => control("remove", { index:+b.dataset.rm }));
+    document.querySelectorAll("[data-rm]").forEach(b => b.onclick = () => control("remove", { index:+b.dataset.rm, video_id: b.dataset.v }));
     document.querySelectorAll("[data-up]").forEach(b => b.onclick = () => control("up", { index:+b.dataset.up }));
   }
 
   const connect = () => {
-    const es = new EventSource("/api/events");
+    const es = new EventSource("/api/events?key=" + encodeURIComponent(key));
     es.onmessage = (e) => render(JSON.parse(e.data));
     es.onerror = () => { es.close(); $("status").textContent = "бот не запущено"; setTimeout(connect, 3000); };
   };

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -14,15 +14,24 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use tokio::sync::Semaphore;
 
+use crate::fsutil::{atomic_write, quarantine};
 use crate::paths;
 use crate::proc::hidden;
 use crate::track::{best_cover, now_secs, Track};
 
 const ORIGIN: &str = "https://music.youtube.com";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const CLIENT_VERSION: &str = "1.20251110.03.00";
+/// Версія клієнта WEB_REMIX за датою (так її будує ytmusicapi): зашита версія рано чи пізно застаріває.
+fn client_version_on(date: chrono::NaiveDate) -> String {
+    format!("1.{}.01.00", date.format("%Y%m%d"))
+}
+
+fn client_version() -> String {
+    client_version_on(chrono::Utc::now().date_naive())
+}
 /// Кеш на диску (data/cache): пошук і фонові плейлисти живуть до 7 днів.
 pub const CACHE_TTL: f64 = 7.0 * 86400.0;
 /// Скільки треків фонового плейлиста тримати в кеші (і завантажувати за раз).
@@ -32,6 +41,19 @@ const PLAYLIST_REFRESH: f64 = 6.0 * 3600.0;
 const SEARCH_LIMIT: usize = 300;
 const SEARCH_TTL: f64 = CACHE_TTL;
 const COOKIES_TTL: Duration = Duration::from_secs(6 * 3600);
+/// На скільки вхід Google вважається зламаним після справжньої помилки cookies (потім пробуємо знову).
+const COOKIES_BROKEN_FOR: Duration = Duration::from_secs(20 * 60);
+/// Після невдалого експорту cookies не повторюємо його так довго (з `force` — коротше).
+const COOKIES_FAIL_BACKOFF: Duration = Duration::from_secs(10 * 60);
+const COOKIES_FAIL_BACKOFF_FORCED: Duration = Duration::from_secs(60);
+/// Раз на скільки (щонайбільше) пробуємо оновити yt-dlp, якщо оновлення не вдається.
+const UPDATE_RETRY: Duration = Duration::from_secs(6 * 3600);
+/// «Пісня» із запасного пошуку (yt-dlp) має бути такої тривалості: так відсіюються мікси, лайви й довгі збірки.
+const FALLBACK_SONG_MIN: u64 = 30;
+const FALLBACK_SONG_MAX: u64 = 20 * 60;
+const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const YTDLP_SUMS_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+const DENO_ZIP: &str = "deno-x86_64-pc-windows-msvc.zip";
 /// Фільтри пошуку YouTube Music («Пісні» / «Відео»), як у ytmusicapi.
 const PARAMS_SONGS: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
 const PARAMS_VIDEOS: &str = "EgWKAQIQAWoMEA4QChADEAQQCRAF";
@@ -271,6 +293,22 @@ pub fn read_cookies(path: &Path) -> HashMap<String, String> {
     out
 }
 
+/// Шукає програму в PATH, не беручи скрипти `.cmd`/`.bat`: для них `cmd.exe` розбирав би `%`
+/// в аргументах (на кшталт `%(.{url,…})j`), а потрібен лише справжній exe.
+fn which_exe(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &[""] };
+    for dir in std::env::split_paths(&path) {
+        for ext in exts {
+            let p = dir.join(format!("{name}{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 /// Де взяти yt-dlp: поруч із ботом (bin/), у PATH або там, куди ставить winget.
 pub fn find_ytdlp() -> Option<PathBuf> {
     let name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
@@ -278,7 +316,7 @@ pub fn find_ytdlp() -> Option<PathBuf> {
     if local.is_file() {
         return Some(local);
     }
-    if let Some(p) = paths::which("yt-dlp") {
+    if let Some(p) = which_exe("yt-dlp") {
         return Some(p);
     }
     #[cfg(windows)]
@@ -296,7 +334,7 @@ pub fn find_deno() -> Option<PathBuf> {
     if own.is_file() {
         return Some(own);
     }
-    if let Some(p) = paths::which("deno") {
+    if let Some(p) = which_exe("deno") {
         return Some(p);
     }
     #[cfg(windows)]
@@ -318,8 +356,15 @@ pub struct MusicSource {
     pub cookies_file: Mutex<String>,
     http: reqwest::Client,
     ytdlp: Mutex<Option<PathBuf>>,
-    cookies_broken: AtomicBool,
+    /// Вхід Google вважається зламаним до цього моменту (потім пробуємо знову).
+    cookies_broken_until: Mutex<Option<Instant>>,
     cookies_at: Mutex<Option<Instant>>,
+    /// Коли востаннє не вдався експорт cookies: не повторюємо його щоразу.
+    cookies_fail_at: Mutex<Option<Instant>>,
+    /// Одне завантаження yt-dlp / Deno за раз.
+    ensure_lock: tokio::sync::Mutex<()>,
+    /// Коли востаннє пробували оновити yt-dlp.
+    update_try: Mutex<Option<Instant>>,
     export_lock: tokio::sync::Mutex<()>,
     slots: Semaphore,
     tmp_seq: AtomicU64,
@@ -370,10 +415,93 @@ pub fn save_cached_playlist(dir: &Path, pid: &str, tracks: &[Track]) {
         let _ = std::fs::create_dir_all(d);
     }
     let c = CachedPlaylist { saved_at: now_secs(), tracks: tracks.iter().take(PLAYLIST_LIMIT).cloned().collect() };
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, serde_json::to_string(&c).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    if let Err(e) = atomic_write(&path, serde_json::to_string(&c).unwrap_or_default().as_bytes()) {
+        tracing::warn!("Кеш плейлиста {pid} не збережено: {e}");
     }
+}
+
+/// Запис кешу пошуку на диск: один запис за раз, унікальний тимчасовий файл.
+fn write_search_cache(dir: &Path, items: &[CachedSearch]) {
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let data = serde_json::to_string(items).unwrap_or_default();
+    if let Err(e) = atomic_write(&dir.join("search.json"), data.as_bytes()) {
+        tracing::warn!("Кеш пошуку не збережено: {e}");
+    }
+}
+
+/// Тимчасовий файл, який зникає разом зі змінною (і при обриві запиту, і при таймауті).
+struct TmpFile(PathBuf);
+
+impl Drop for TmpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Прибирає копії cookies `data/tmp/ck-*.txt`, що лишилися від попередніх запусків (обрив, вимкнення).
+pub fn cleanup_tmp_cookies() {
+    let mine = format!("ck-{}-", std::process::id());
+    let Ok(rd) = std::fs::read_dir(paths::data_dir().join("tmp")) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("ck-") && name.ends_with(".txt") && !name.starts_with(&mine) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Запускає команду й чекає її завершення. `Ok(None)` — вичерпано час: тоді вбивається все дерево процесів
+/// (yt-dlp.exe — лише завантажувач, справжня робота йде в дочірньому процесі).
+async fn run_output(mut cmd: tokio::process::Command, timeout: Duration) -> std::io::Result<Option<std::process::Output>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let mut out = child.stdout.take();
+    let mut err = child.stderr.take();
+    let read_out = tokio::spawn(async move {
+        let mut b = Vec::new();
+        if let Some(o) = out.as_mut() {
+            let _ = o.read_to_end(&mut b).await;
+        }
+        b
+    });
+    let read_err = tokio::spawn(async move {
+        let mut b = Vec::new();
+        if let Some(o) = err.as_mut() {
+            let _ = o.read_to_end(&mut b).await;
+        }
+        b
+    });
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = read_out.await.unwrap_or_default();
+            let stderr = read_err.await.unwrap_or_default();
+            Ok(Some(std::process::Output { status, stdout, stderr }))
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            kill_tree(pid).await;
+            let _ = child.kill().await;
+            read_out.abort();
+            read_err.abort();
+            Ok(None)
+        }
+    }
+}
+
+/// Вбиває процес разом із дочірніми (Windows: taskkill /T). На інших системах нічого, лишається `kill`.
+async fn kill_tree(pid: Option<u32>) {
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        let mut c = hidden("taskkill");
+        c.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let _ = tokio::time::timeout(Duration::from_secs(5), c.status()).await;
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
 }
 
 /// Прибирає з кешу все, що старше 7 днів.
@@ -394,8 +522,11 @@ impl MusicSource {
             cookies_file: Mutex::new(cookies_file.trim().to_string()),
             http,
             ytdlp: Mutex::new(find_ytdlp()),
-            cookies_broken: AtomicBool::new(false),
+            cookies_broken_until: Mutex::new(None),
             cookies_at: Mutex::new(None),
+            cookies_fail_at: Mutex::new(None),
+            ensure_lock: tokio::sync::Mutex::new(()),
+            update_try: Mutex::new(None),
             export_lock: tokio::sync::Mutex::new(()),
             slots: Semaphore::new(2),
             tmp_seq: AtomicU64::new(0),
@@ -416,28 +547,33 @@ impl MusicSource {
     /// Завантажує збережені пошуки (до 7 днів), щоб повторні замовлення знаходились миттєво.
     pub fn load_search_cache(&self) {
         prune_cache(&self.cache_dir);
-        let Ok(text) = std::fs::read_to_string(self.cache_dir.join("search.json")) else { return };
-        let items: Vec<CachedSearch> = serde_json::from_str(&text).unwrap_or_default();
+        let path = self.cache_dir.join("search.json");
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let items: Vec<CachedSearch> = match serde_json::from_str(&text) {
+            Ok(i) => i,
+            Err(e) => {
+                let kept = quarantine(&path);
+                tracing::warn!("Кеш пошуку пошкоджено ({e}){} — починаю з порожнього", if kept { ", копію збережено як .bad" } else { "" });
+                return;
+            }
+        };
         let mut c = self.search_cache.lock().unwrap();
         for it in items.into_iter().filter(|i| now_secs() - i.at < SEARCH_TTL) {
             c.insert((it.q, it.songs), (it.at, it.tracks));
         }
     }
 
+    fn search_cache_snapshot(&self) -> Vec<CachedSearch> {
+        let c = self.search_cache.lock().unwrap();
+        let mut v: Vec<CachedSearch> = c.iter().map(|((q, songs), (at, tracks))| CachedSearch { q: q.clone(), songs: *songs, at: *at, tracks: tracks.clone() }).collect();
+        v.sort_by(|a, b| b.at.total_cmp(&a.at));
+        v.truncate(SEARCH_LIMIT);
+        v
+    }
+
+    #[cfg(test)]
     fn save_search_cache(&self) {
-        let items: Vec<CachedSearch> = {
-            let c = self.search_cache.lock().unwrap();
-            let mut v: Vec<CachedSearch> = c.iter().map(|((q, songs), (at, tracks))| CachedSearch { q: q.clone(), songs: *songs, at: *at, tracks: tracks.clone() }).collect();
-            v.sort_by(|a, b| b.at.total_cmp(&a.at));
-            v.truncate(SEARCH_LIMIT);
-            v
-        };
-        let _ = std::fs::create_dir_all(&self.cache_dir);
-        let path = self.cache_dir.join("search.json");
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, serde_json::to_string(&items).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        write_search_cache(&self.cache_dir, &self.search_cache_snapshot());
     }
 
     pub fn ytdlp_path(&self) -> Option<PathBuf> {
@@ -448,14 +584,31 @@ impl MusicSource {
         paths::data_dir().join("yt-cookies.txt")
     }
 
+    /// Вхід Google тимчасово вимкнено після справжньої помилки cookies (самі скидаються через 20 хв).
+    fn cookies_broken(&self) -> bool {
+        let mut g = self.cookies_broken_until.lock().unwrap();
+        match *g {
+            Some(t) if Instant::now() < t => true,
+            Some(_) => {
+                *g = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn mark_cookies_broken(&self) {
+        *self.cookies_broken_until.lock().unwrap() = Some(Instant::now() + COOKIES_BROKEN_FOR);
+    }
+
     fn uses_login(&self) -> bool {
-        !self.cookies_broken.load(Ordering::Relaxed)
+        !self.cookies_broken()
             && (!self.cookies_from_browser.lock().unwrap().is_empty() || !self.cookies_file.lock().unwrap().is_empty())
     }
 
     /// Файл cookies, з яким працюють yt-dlp і лайки (None — без логіну).
     fn cookie_source(&self) -> Option<PathBuf> {
-        if self.cookies_broken.load(Ordering::Relaxed) {
+        if self.cookies_broken() {
             return None;
         }
         let file = self.cookies_file.lock().unwrap().clone();
@@ -473,12 +626,17 @@ impl MusicSource {
     /// Так yt-dlp не розшифровує cookies Firefox на кожен трек — це найдовша частина запуску.
     pub async fn refresh_cookies(&self, force: bool) {
         let browser = self.cookies_from_browser.lock().unwrap().clone();
-        if browser.is_empty() || self.cookies_broken.load(Ordering::Relaxed) || !self.cookies_file.lock().unwrap().is_empty() {
+        if browser.is_empty() || self.cookies_broken() || !self.cookies_file.lock().unwrap().is_empty() {
             return;
         }
         let _g = self.export_lock.lock().await;
         let fresh = self.cookies_at.lock().unwrap().map(|t| t.elapsed() < COOKIES_TTL).unwrap_or(false);
         if fresh && !force && Self::exported_cookies().is_file() {
+            return;
+        }
+        // після невдалого експорту не запускаємо його знову на кожен виклик
+        let backoff = if force { COOKIES_FAIL_BACKOFF_FORCED } else { COOKIES_FAIL_BACKOFF };
+        if self.cookies_fail_at.lock().unwrap().map(|t| t.elapsed() < backoff).unwrap_or(false) {
             return;
         }
         let Some(exe) = self.ensure_ytdlp().await else { return };
@@ -493,22 +651,24 @@ impl MusicSource {
             .arg("--cookies")
             .arg(&tmp)
             .arg("https://music.youtube.com/playlist?list=LM");
-        let res = tokio::time::timeout(Duration::from_secs(90), cmd.output()).await;
-        let err = match res {
-            Ok(Ok(o)) => String::from_utf8_lossy(&o.stderr).to_string(),
-            Ok(Err(e)) => e.to_string(),
-            Err(_) => "yt-dlp не відповів за 90 с".into(),
+        let err = match run_output(cmd, Duration::from_secs(90)).await {
+            Ok(Some(o)) => String::from_utf8_lossy(&o.stderr).to_string(),
+            Ok(None) => "yt-dlp не відповів за 90 с".into(),
+            Err(e) => e.to_string(),
         };
         if tmp.is_file() && std::fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) {
             let _ = std::fs::rename(&tmp, &out);
             *self.cookies_at.lock().unwrap() = Some(Instant::now());
+            *self.cookies_fail_at.lock().unwrap() = None;
             return;
         }
+        let _ = std::fs::remove_file(&tmp);
+        *self.cookies_fail_at.lock().unwrap() = Some(Instant::now());
         let low = err.to_lowercase();
         if low.contains("cookie") || low.contains(&browser) || low.contains("profile") {
             // логін недоступний (браузер не встановлено / профіль заблоковано) — граємо без нього
             tracing::warn!("Логін Google недоступний ({}) — працюю без нього", first_line(&err));
-            self.cookies_broken.store(true, Ordering::Relaxed);
+            self.mark_cookies_broken();
         } else {
             tracing::info!("Не вдалося перенести вхід Google: {}", first_line(&err));
         }
@@ -524,8 +684,13 @@ impl MusicSource {
         Some(c.contains_key("SAPISID") || c.contains_key("__Secure-3PAPISID"))
     }
 
-    /// yt-dlp є? Якщо ні — на Windows завантажує його з GitHub у bin/.
+    /// yt-dlp є? Якщо ні — на Windows завантажує його з GitHub у bin/ (з перевіркою SHA-256).
     pub async fn ensure_ytdlp(&self) -> Option<PathBuf> {
+        if let Some(p) = self.ytdlp_path().filter(|p| p.is_file()) {
+            return Some(p);
+        }
+        // одне завантаження за раз: warmup і перший виклик не качають файл удвох і не запускають недописаний exe
+        let _g = self.ensure_lock.lock().await;
         if let Some(p) = self.ytdlp_path().filter(|p| p.is_file()) {
             return Some(p);
         }
@@ -537,10 +702,9 @@ impl MusicSource {
             tracing::error!("yt-dlp не знайдено — встановіть його (див. README)");
             return None;
         }
-        let _g = self.export_lock.try_lock();
         tracing::info!("yt-dlp не знайдено — завантажую з GitHub");
         let dest = paths::bin_dir().join("yt-dlp.exe");
-        match download(&self.http, "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", &dest).await {
+        match download_checked(&self.http, YTDLP_URL, Some((YTDLP_SUMS_URL, "yt-dlp.exe")), &dest).await {
             Ok(()) => {
                 *self.ytdlp.lock().unwrap() = Some(dest.clone());
                 Some(dest)
@@ -552,16 +716,26 @@ impl MusicSource {
         }
     }
 
-    /// Deno потрібен yt-dlp, щоб YouTube віддавав робочі посилання на звук. Немає — завантажуємо в bin/.
+    /// Deno потрібен yt-dlp, щоб YouTube віддавав робочі посилання на звук. Немає — завантажуємо в bin/
+    /// (zip перевіряється за `*.zip.sha256sum` із того ж релізу й розпаковується лише при збігу).
     pub async fn ensure_deno(&self) {
         if self.deno.lock().unwrap().is_some() || !cfg!(windows) {
+            return;
+        }
+        let _g = self.ensure_lock.lock().await;
+        if self.deno.lock().unwrap().is_some() {
+            return;
+        }
+        if let Some(p) = find_deno() {
+            *self.deno.lock().unwrap() = Some(p);
             return;
         }
         tracing::info!("Deno не знайдено — завантажую з GitHub (потрібен yt-dlp для YouTube)");
         let zip = paths::bin_dir().join("deno-download.zip");
         let _ = std::fs::create_dir_all(paths::bin_dir());
-        let url = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
-        if let Err(e) = download(&self.http, url, &zip).await {
+        let url = format!("https://github.com/denoland/deno/releases/latest/download/{DENO_ZIP}");
+        let sums = format!("{url}.sha256sum");
+        if let Err(e) = download_checked(&self.http, &url, Some((sums.as_str(), DENO_ZIP)), &zip).await {
             tracing::warn!("Не вдалося завантажити Deno: {e}. Встановіть: winget install -e --id DenoLand.Deno");
             let _ = std::fs::remove_file(&zip);
             return;
@@ -592,7 +766,9 @@ impl MusicSource {
         }
     }
 
-    /// Оновлює yt-dlp, якщо він наш (bin/) і не оновлювався тиждень.
+    /// Оновлює yt-dlp, якщо він наш (bin/) і не оновлювався тиждень. Займає один слот (не обидва),
+    /// після невдачі повторює не частіше ніж раз на 6 годин. Для довгоживучого бота викликається
+    /// у фоні з `ytdlp_with` (див. `kick_update`).
     pub async fn self_update_ytdlp(&self) {
         let Some(exe) = self.ytdlp_path() else { return };
         if !exe.starts_with(paths::bin_dir()) {
@@ -603,16 +779,32 @@ impl MusicSource {
         if !old {
             return;
         }
-        let _slot = self.slots.acquire_many(2).await;
+        {
+            let mut t = self.update_try.lock().unwrap();
+            if t.map(|t| t.elapsed() < UPDATE_RETRY).unwrap_or(false) {
+                return;
+            }
+            *t = Some(Instant::now());
+        }
+        let _slot = self.slots.acquire().await;
         let mut cmd = hidden(&exe);
         cmd.args(["-U", "--no-warnings"]);
-        match tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
-            Ok(Ok(o)) if o.status.success() => {
+        match run_output(cmd, Duration::from_secs(120)).await {
+            Ok(Some(o)) if o.status.success() => {
                 let _ = std::fs::write(&stamp, "");
                 tracing::info!("yt-dlp: {}", first_line(&String::from_utf8_lossy(&o.stdout)));
             }
             _ => tracing::info!("Не вдалося оновити yt-dlp — спробую пізніше"),
         }
+    }
+
+    /// Раз на кілька годин запускає перевірку оновлення yt-dlp у фоні (щоб бот, який працює тижнями, теж оновлювався).
+    fn kick_update(&self) {
+        if self.update_try.lock().unwrap().map(|t| t.elapsed() < UPDATE_RETRY).unwrap_or(false) {
+            return;
+        }
+        let Some(me) = self.me.get().and_then(|w| w.upgrade()) else { return };
+        tokio::spawn(async move { me.self_update_ytdlp().await });
     }
 
     /// Запуск yt-dlp. Повертає stdout або текст помилки.
@@ -623,6 +815,7 @@ impl MusicSource {
     /// alt — запасний спосіб: без входу Google і з клієнтом YouTube, якому не потрібен JS.
     async fn ytdlp_with(&self, args: &[&str], timeout: u64, alt: bool) -> Result<String, String> {
         let exe = self.ensure_ytdlp().await.ok_or_else(|| "yt-dlp не знайдено".to_string())?;
+        self.kick_update();
         if !alt {
             self.refresh_cookies(false).await;
         }
@@ -634,7 +827,9 @@ impl MusicSource {
             let tmp = paths::data_dir().join("tmp").join(format!("ck-{}-{n}.txt", std::process::id()));
             let _ = std::fs::create_dir_all(tmp.parent().unwrap());
             if std::fs::copy(&src, &tmp).is_ok() {
-                tmp_cookie = Some(tmp);
+                tmp_cookie = Some(TmpFile(tmp));
+            } else {
+                let _ = std::fs::remove_file(&tmp);
             }
         }
         let mut cmd = hidden(&exe);
@@ -650,18 +845,15 @@ impl MusicSource {
             }
         }
         if let Some(c) = &tmp_cookie {
-            cmd.arg("--cookies").arg(c);
+            cmd.arg("--cookies").arg(&c.0);
         }
         cmd.args(args);
-        let res = tokio::time::timeout(Duration::from_secs(timeout), cmd.output()).await;
-        if let Some(c) = tmp_cookie {
-            let _ = std::fs::remove_file(c);
-        }
-        match res {
-            Ok(Ok(o)) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
-            Ok(Ok(o)) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err(format!("yt-dlp не відповів за {timeout} с")),
+        // `tmp_cookie` видалить копію cookies при будь-якому виході (також при обриві запиту)
+        match run_output(cmd, Duration::from_secs(timeout)).await {
+            Ok(Some(o)) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+            Ok(Some(o)) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            Ok(None) => Err(format!("yt-dlp не відповів за {timeout} с")),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -670,9 +862,9 @@ impl MusicSource {
             Ok(out) => out.lines().rev().find(|l| l.trim_start().starts_with('{')).and_then(|l| serde_json::from_str(l).ok()),
             Err(e) => {
                 let low = e.to_lowercase();
-                if self.uses_login() && (low.contains("cookie") || low.contains("sign in to confirm")) && !low.contains("not a bot") {
+                if self.uses_login() && is_cookie_load_error(&low) {
                     tracing::warn!("Логін Google не спрацював ({}) — працюю без нього", first_line(&e));
-                    self.cookies_broken.store(true, Ordering::Relaxed);
+                    self.mark_cookies_broken();
                     return Box::pin(self.ytdlp_json(args, timeout)).await;
                 }
                 tracing::warn!("yt-dlp: {}", first_line(&e));
@@ -683,7 +875,8 @@ impl MusicSource {
 
     // ── InnerTube ──
     async fn innertube(&self, endpoint: &str, mut body: Value, auth: bool) -> Result<Value, MusicError> {
-        body["context"] = json!({"client": {"clientName": "WEB_REMIX", "clientVersion": CLIENT_VERSION, "hl": "en", "gl": "UA"}});
+        let version = client_version();
+        body["context"] = json!({"client": {"clientName": "WEB_REMIX", "clientVersion": version, "hl": "en", "gl": "UA"}});
         let mut rb = self
             .http
             .post(format!("{ORIGIN}/youtubei/v1/{endpoint}?prettyPrint=false"))
@@ -692,7 +885,7 @@ impl MusicSource {
             .header("X-Origin", ORIGIN)
             .header("Referer", format!("{ORIGIN}/"))
             .header("X-YouTube-Client-Name", "67")
-            .header("X-YouTube-Client-Version", CLIENT_VERSION)
+            .header("X-YouTube-Client-Version", &version)
             .timeout(Duration::from_secs(15))
             .json(&body);
         if auth {
@@ -706,33 +899,46 @@ impl MusicSource {
         }
         let r = rb.send().await.map_err(|e| MusicError::Other(e.to_string()))?;
         let status = r.status();
-        let v: Value = r.json().await.map_err(|e| MusicError::Other(e.to_string()))?;
+        // статус — до розбору тіла: 401/403/5xx часто приходять із HTML, а не з JSON
         if !status.is_success() {
             if auth && (status.as_u16() == 401 || status.as_u16() == 403) {
                 return Err(MusicError::LoginRequired);
             }
-            return Err(MusicError::Other(format!("YouTube Music відповів {status}: {}", v["error"]["message"].as_str().unwrap_or(""))));
+            let body = r.text().await.unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["error"]["message"].as_str().map(String::from)).unwrap_or_default();
+            return Err(MusicError::Other(format!("YouTube Music відповів {status}: {msg}")));
         }
-        Ok(v)
+        r.json().await.map_err(|e| MusicError::Other(e.to_string()))
     }
 
-    async fn search_uncached(&self, query: &str, only_songs: bool, limit: usize) -> Vec<Track> {
+    /// Пошук без кешу. Друге значення — чи можна результат кешувати: відповідь запасного шляху (yt-dlp) — ні.
+    async fn search_uncached(&self, query: &str, only_songs: bool, limit: usize) -> (Vec<Track>, bool) {
         let filters: &[&str] = if only_songs { &[PARAMS_SONGS] } else { &[PARAMS_SONGS, PARAMS_VIDEOS] };
+        let mut found: Vec<Track> = Vec::new();
+        // «Відео» додаються поряд із піснями (пісні — першими), а не лише коли пісень немає
         for params in filters {
             match self.innertube("search", json!({"query": query, "params": params}), false).await {
                 Ok(v) => {
-                    let found = parse_search(&v, limit);
-                    if !found.is_empty() {
-                        return found;
+                    for t in parse_search(&v, limit) {
+                        if !found.iter().any(|x| x.video_id == t.video_id) {
+                            found.push(t);
+                        }
                     }
                 }
                 Err(e) => tracing::warn!("Пошук YT Music не вдався: {e}"),
             }
         }
-        // запасний шлях — пошук YouTube через yt-dlp
+        if !found.is_empty() {
+            return (found, true);
+        }
+        // запасний шлях — пошук YouTube через yt-dlp; результат не кешується, бо може бути «не піснею»
         let q = format!("ytsearch{limit}:{query}");
-        let Some(v) = self.ytdlp_json(&["--flat-playlist", "-J", &q], 40).await else { return vec![] };
-        flat_entries(&v, "request")
+        let Some(v) = self.ytdlp_json(&["--flat-playlist", "-J", &q], 40).await else { return (vec![], false) };
+        let mut found = flat_entries(&v, "request");
+        if only_songs {
+            found.retain(|t| (FALLBACK_SONG_MIN..=FALLBACK_SONG_MAX).contains(&t.duration));
+        }
+        (found, false)
     }
 
     pub async fn search(&self, query: &str, only_songs: bool) -> Vec<Track> {
@@ -742,8 +948,8 @@ impl MusicSource {
                 return hit.clone();
             }
         }
-        let found = self.search_uncached(query, only_songs, 8).await;
-        if !found.is_empty() {
+        let (found, cacheable) = self.search_uncached(query, only_songs, 8).await;
+        if cacheable && !found.is_empty() {
             {
                 let mut c = self.search_cache.lock().unwrap();
                 if c.len() >= SEARCH_LIMIT {
@@ -754,7 +960,10 @@ impl MusicSource {
                 }
                 c.insert(key, (now_secs(), found.clone()));
             }
-            self.save_search_cache();
+            // серіалізація й запис — поза async-задачею
+            let items = self.search_cache_snapshot();
+            let dir = self.cache_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || write_search_cache(&dir, &items)).await;
         }
         found
     }
@@ -806,6 +1015,7 @@ impl MusicSource {
 
     /// Готує все наперед, щоб перший «!трек» і перший трек не чекали на ініціалізацію.
     pub async fn warmup(&self) {
+        cleanup_tmp_cookies();
         self.ensure_ytdlp().await;
         self.ensure_deno().await;
         self.refresh_cookies(false).await;
@@ -816,25 +1026,43 @@ impl MusicSource {
         match self.innertube("player", json!({"videoId": video_id}), false).await {
             Ok(v) if v["videoDetails"]["videoId"].is_string() => {
                 let vd = &v["videoDetails"];
-                return Some(Track {
-                    video_id: video_id.into(),
-                    title: vd["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Без назви").into(),
-                    artist: vd["author"].as_str().unwrap_or("").trim_end_matches(" - Topic").into(),
-                    duration: vd["lengthSeconds"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
-                    cover: best_cover(Some(&vd["thumbnail"]["thumbnails"]), video_id),
-                    ..Default::default()
-                });
+                // пряма трансляція не має кінця: ліміт тривалості її б не зупинив
+                if vd["isLive"].as_bool() == Some(true) || vd["isUpcoming"].as_bool() == Some(true) {
+                    tracing::info!("Відео {video_id} — пряма трансляція, пропускаю");
+                    return None;
+                }
+                let duration: u64 = vd["lengthSeconds"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+                if duration > 0 {
+                    return Some(Track {
+                        video_id: video_id.into(),
+                        title: vd["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Без назви").into(),
+                        artist: vd["author"].as_str().unwrap_or("").trim_end_matches(" - Topic").into(),
+                        duration,
+                        cover: best_cover(Some(&vd["thumbnail"]["thumbnails"]), video_id),
+                        ..Default::default()
+                    });
+                }
+                // тривалість невідома — беремо її з yt-dlp нижче
             }
             Ok(_) => {}
             Err(e) => tracing::info!("Дані треку {video_id} не отримано ({e}) — пробую yt-dlp"),
         }
         let url = format!("https://www.youtube.com/watch?v={video_id}");
         let v = self.ytdlp_json(&["-J", "--skip-download", "--no-playlist", &url], 60).await?;
+        if is_live_entry(&v) {
+            tracing::info!("Відео {video_id} — пряма трансляція, пропускаю");
+            return None;
+        }
+        let duration = v["duration"].as_f64().unwrap_or(0.0) as u64;
+        if duration == 0 {
+            tracing::info!("Відео {video_id}: тривалість невідома, пропускаю");
+            return None;
+        }
         Some(Track {
             video_id: video_id.into(),
             title: v["track"].as_str().or(v["title"].as_str()).unwrap_or("Без назви").into(),
             artist: v["artist"].as_str().or(v["uploader"].as_str()).unwrap_or("").into(),
-            duration: v["duration"].as_f64().unwrap_or(0.0) as u64,
+            duration,
             cover: best_cover(Some(&v["thumbnails"]), video_id),
             ..Default::default()
         })
@@ -954,6 +1182,17 @@ impl MusicSource {
     }
 }
 
+/// Пряма трансляція (або її анонс) за полями yt-dlp.
+fn is_live_entry(e: &Value) -> bool {
+    e["is_live"].as_bool() == Some(true) || matches!(e["live_status"].as_str(), Some("is_live" | "is_upcoming"))
+}
+
+/// Приватні та видалені відео в плейлисті: yt-dlp показує їх із заглушкою замість назви.
+fn is_unavailable_entry(e: &Value, title: &str) -> bool {
+    let t = title.trim().to_lowercase();
+    matches!(t.as_str(), "[private video]" | "[deleted video]" | "[unavailable video]") || e["availability"].as_str() == Some("private")
+}
+
 fn flat_entries(v: &Value, source: &str) -> Vec<Track> {
     v["entries"]
         .as_array()
@@ -961,11 +1200,20 @@ fn flat_entries(v: &Value, source: &str) -> Vec<Track> {
             a.iter()
                 .filter_map(|e| {
                     let vid = e["id"].as_str().filter(|id| id.len() == 11)?;
+                    let title = e["title"].as_str().unwrap_or("Без назви");
+                    if is_unavailable_entry(e, title) || is_live_entry(e) {
+                        return None;
+                    }
+                    let duration = e["duration"].as_f64().unwrap_or(0.0) as u64;
+                    // результат пошуку без тривалості обійшов би ліміт довжини
+                    if source == "request" && duration == 0 {
+                        return None;
+                    }
                     Some(Track {
                         video_id: vid.into(),
-                        title: e["title"].as_str().unwrap_or("Без назви").into(),
+                        title: title.into(),
                         artist: e["uploader"].as_str().or(e["channel"].as_str()).unwrap_or("").trim_end_matches(" - Topic").into(),
-                        duration: e["duration"].as_f64().unwrap_or(0.0) as u64,
+                        duration,
                         cover: best_cover(Some(&e["thumbnails"]), vid),
                         source: source.into(),
                         ..Default::default()
@@ -976,12 +1224,28 @@ fn flat_entries(v: &Value, source: &str) -> Vec<Track> {
         .unwrap_or_default()
 }
 
+/// Справжня помилка завантаження cookies (а не відмова YouTube для конкретного відео): текст yt-dlp у нижньому регістрі.
+/// «Use --cookies-from-browser or --cookies for the authentication» тут навмисно не рахується.
+fn is_cookie_load_error(low: &str) -> bool {
+    low.contains("failed to decrypt")
+        || low.contains("netscape")
+        || low.contains("cookie database")
+        || (low.contains("could not find") && low.contains("cookies"))
+        || (low.contains("could not copy") && low.contains("cookie"))
+}
+
 pub fn first_line(s: &str) -> String {
     s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(300).collect()
 }
 
 /// Завантажує файл (з переходами за посиланнями) і кладе його на місце лише цілим.
 pub async fn download(http: &reqwest::Client, url: &str, dest: &Path) -> Result<(), String> {
+    download_verified(http, url, dest, None).await
+}
+
+/// Те саме, але з перевіркою SHA-256 (hex). Файл під час завантаження лежить як `.part`;
+/// при невідповідності суми він видаляється, і `dest` не з'являється (не запускається нічого неперевіреного).
+pub async fn download_verified(http: &reqwest::Client, url: &str, dest: &Path, expected_sha256: Option<&str>) -> Result<(), String> {
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
     let r = http.get(url).header("User-Agent", "pipabobik").timeout(Duration::from_secs(600)).send().await.map_err(|e| e.to_string())?;
@@ -992,14 +1256,78 @@ pub async fn download(http: &reqwest::Client, url: &str, dest: &Path) -> Result<
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     let tmp = dest.with_extension("part");
-    let mut f = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
-    let mut s = r.bytes_stream();
-    while let Some(chunk) = s.next().await {
-        f.write_all(&chunk.map_err(|e| e.to_string())?).await.map_err(|e| e.to_string())?;
+    let res: Result<String, String> = async {
+        let mut f = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        let mut s = r.bytes_stream();
+        while let Some(chunk) = s.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            hasher.update(&chunk);
+            f.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        }
+        f.flush().await.map_err(|e| e.to_string())?;
+        Ok(hex::encode(hasher.finalize()))
     }
-    f.flush().await.map_err(|e| e.to_string())?;
-    drop(f);
-    std::fs::rename(&tmp, dest).map_err(|e| e.to_string())
+    .await;
+    let actual = match res {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    if let Some(want) = expected_sha256 {
+        if !actual.eq_ignore_ascii_case(want.trim()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("SHA-256 не збігається (очікувалось {}, отримано {actual}) — файл видалено", want.trim()));
+        }
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Знаходить суму SHA-256 для файлу `name` у тексті формату `sha256sum` («<hash>  <ім'я>»).
+/// Файл із єдиною «голою» сумою (без імені) теж підходить.
+pub fn parse_checksum(text: &str, name: &str) -> Option<String> {
+    let mut bare = None;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let Some(h) = it.next().filter(|h| is_sha256_hex(h)) else { continue };
+        match it.next() {
+            Some(f) if f.trim_start_matches('*').trim_start_matches("./") == name => return Some(h.to_lowercase()),
+            Some(_) => {}
+            None => bare = Some(h.to_lowercase()),
+        }
+    }
+    bare
+}
+
+/// Завантажує файл і, якщо вдалося отримати офіційну суму (`sums` = (посилання на файл сум, ім'я файлу в ньому)),
+/// звіряє SHA-256. Немає суми — безпечна деградація: попередження в лог і завантаження без перевірки
+/// (щоб не ламати перший запуск, коли GitHub тимчасово не віддає файл сум).
+async fn download_checked(http: &reqwest::Client, url: &str, sums: Option<(&str, &str)>, dest: &Path) -> Result<(), String> {
+    let mut expected = None;
+    if let Some((sums_url, name)) = sums {
+        let text = async {
+            let r = http.get(sums_url).header("User-Agent", "pipabobik").timeout(Duration::from_secs(30)).send().await.map_err(|e| e.to_string())?;
+            if !r.status().is_success() {
+                return Err(format!("HTTP {}", r.status()));
+            }
+            r.text().await.map_err(|e| e.to_string())
+        }
+        .await;
+        match text.map_err(|e| e.to_string()).and_then(|t| parse_checksum(&t, name).ok_or_else(|| format!("у файлі сум немає запису для {name}"))) {
+            Ok(h) => expected = Some(h),
+            Err(e) => tracing::warn!("Офіційну суму SHA-256 для {name} не отримано ({e}) — файл буде встановлено без перевірки"),
+        }
+    }
+    download_verified(http, url, dest, expected.as_deref()).await
 }
 
 #[cfg(test)]
@@ -1138,5 +1466,76 @@ mod tests {
         let m2 = MusicSource { cache_dir: dir.path().to_path_buf(), ..MusicSource::new("", "", reqwest::Client::new()) };
         m2.load_search_cache();
         assert_eq!(m2.search_cache.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn checksum_lines_are_parsed() {
+        let h1 = "a".repeat(64);
+        let h2 = "B".repeat(64);
+        let text = format!("{h1}  yt-dlp\n{h2} *yt-dlp.exe\nnot a hash  x\n");
+        assert_eq!(parse_checksum(&text, "yt-dlp.exe"), Some("b".repeat(64)));
+        assert_eq!(parse_checksum(&text, "other.exe"), None);
+        assert_eq!(parse_checksum(&format!("{h1}\n"), "deno.zip"), Some(h1.clone()));
+        assert_eq!(parse_checksum(&format!("{h1}  ./deno.zip\n"), "deno.zip"), Some(h1));
+    }
+
+    #[test]
+    fn cookie_errors_are_only_real_cookie_load_failures() {
+        assert!(is_cookie_load_error("error: could not find firefox cookies database in x"));
+        assert!(is_cookie_load_error("failed to decrypt with dpapi"));
+        assert!(!is_cookie_load_error("sign in to confirm your age. use --cookies-from-browser or --cookies for the authentication"));
+        assert!(!is_cookie_load_error("private video. sign in if you've been granted access"));
+    }
+
+    #[test]
+    fn flat_entries_skip_private_deleted_live_and_zero_duration_search() {
+        let v = json!({"entries": [
+            {"id": "abcdefghijk", "title": "[Private video]", "duration": 100.0},
+            {"id": "abcdefghijl", "title": "[Deleted video]"},
+            {"id": "abcdefghijm", "title": "Live", "live_status": "is_live", "duration": 100.0},
+            {"id": "abcdefghijn", "title": "No duration"},
+            {"id": "abcdefghijo", "title": "Ok", "duration": 200.0}
+        ]});
+        let t = flat_entries(&v, "request");
+        assert_eq!(t.iter().map(|x| x.video_id.as_str()).collect::<Vec<_>>(), vec!["abcdefghijo"]);
+        // у плейлисті відео без тривалості лишається (воно не пошук), приватні й лайви — ні
+        let t = flat_entries(&v, "fallback");
+        assert_eq!(t.iter().map(|x| x.video_id.as_str()).collect::<Vec<_>>(), vec!["abcdefghijn", "abcdefghijo"]);
+    }
+
+    #[test]
+    fn client_version_follows_the_date() {
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 3, 9).unwrap();
+        assert_eq!(client_version_on(d), "1.20260309.01.00");
+    }
+
+    #[test]
+    fn broken_search_cache_is_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("search.json"), "{oops").unwrap();
+        let m = MusicSource { cache_dir: dir.path().to_path_buf(), ..MusicSource::new("", "", reqwest::Client::new()) };
+        m.load_search_cache();
+        assert_eq!(std::fs::read_to_string(dir.path().join("search.json.bad")).unwrap(), "{oops");
+    }
+
+    #[test]
+    fn cookies_broken_flag_expires() {
+        let m = MusicSource::new("firefox", "", reqwest::Client::new());
+        assert!(!m.cookies_broken());
+        m.mark_cookies_broken();
+        assert!(m.cookies_broken());
+        *m.cookies_broken_until.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!m.cookies_broken());
+    }
+
+    #[tokio::test]
+    async fn run_output_returns_none_on_timeout() {
+        let mut cmd = hidden(if cfg!(windows) { "ping" } else { "sleep" });
+        if cfg!(windows) {
+            cmd.args(["-n", "6", "127.0.0.1"]);
+        } else {
+            cmd.arg("5");
+        }
+        assert!(run_output(cmd, Duration::from_millis(300)).await.unwrap().is_none());
     }
 }

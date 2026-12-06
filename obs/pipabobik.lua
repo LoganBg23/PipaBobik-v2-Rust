@@ -32,6 +32,14 @@ local function file_exists(p)
 	return false
 end
 
+-- OBS на Windows відкриває файли в ANSI-кодуванні, а шлях із вікна вибору папки приходить у UTF-8:
+-- кирилиця в шляху може «не відкритись». Тому перевіряємо шлях і пишемо причину в журнал OBS.
+local function has_non_ascii(s)
+	return s:find("[\128-\255]") ~= nil
+end
+
+local ASCII_HINT = "Перенесіть бота в папку з латинською назвою без кирилиці (наприклад, C:/Users/<ім'я>/AppData/Local/PipaBobik) і вкажіть її в налаштуваннях скрипта."
+
 local function write_state(state)
 	current = state
 	if bot_dir == "" then return end
@@ -40,13 +48,29 @@ local function write_state(state)
 		f:write(state .. " " .. os.time())
 		f:close()
 	else
-		obs.script_log(obs.LOG_WARNING, "pipabobik: не вдалося записати data/obs_state — перевірте папку бота")
+		obs.script_log(obs.LOG_WARNING, "pipabobik: не вдалося записати data/obs_state — перевірте папку бота"
+			.. (has_non_ascii(bot_dir) and ". У шляху є не латинські символи, OBS часто не відкриває такі шляхи. " .. ASCII_HINT or ""))
 	end
 end
 
 -- PipaBobik.exe поруч із config.toml (Windows) або pipabobik (Linux/macOS, для розробки)
 local function exe_path()
 	return path(bot_dir, is_windows and "PipaBobik.exe" or "pipabobik")
+end
+
+-- Перевірка папки бота: чи відкривається PipaBobik.exe. Повідомлення — один раз на кожну вказану папку.
+local checked_dir = nil
+local function check_bot_dir()
+	if bot_dir == "" or checked_dir == bot_dir then return end
+	checked_dir = bot_dir
+	local non_ascii = has_non_ascii(bot_dir)
+	if not file_exists(exe_path()) then
+		obs.script_log(obs.LOG_WARNING, "pipabobik: не вдається відкрити " .. exe_path()
+			.. (non_ascii and " — у шляху є не латинські символи, OBS на Windows часто не відкриває такі шляхи. " .. ASCII_HINT
+				or " — вкажіть папку, де лежить PipaBobik.exe"))
+	elseif non_ascii then
+		obs.script_log(obs.LOG_WARNING, "pipabobik: шлях до папки бота містить не латинські символи. Якщо бот не запускається або не бачить трансляцію — " .. ASCII_HINT)
+	end
 end
 
 local function run(args)
@@ -147,6 +171,7 @@ end
 function script_update(settings)
 	bot_dir = obs.obs_data_get_string(settings, "bot_dir")
 	if is_windows then bot_dir = bot_dir:gsub("/", "\\") end
+	check_bot_dir()
 	mode = obs.obs_data_get_string(settings, "mode")
 	open_panel = obs.obs_data_get_bool(settings, "open_panel")
 end

@@ -1,6 +1,6 @@
 //! Команди чату.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use crate::access::Access;
@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::jukebox::{BoxFut, Jukebox, Place};
 use crate::music::MusicSource;
 use crate::track::{extract_video_id, fmt_time, Track};
-use crate::twitch::ChatMessage;
+use crate::twitch::{trim_invisible, ChatMessage};
 
 /// «@бот іди нахуй» і подібне (іді/иди/йди/пішов…, «на хуй», «нахер»).
 static INSULT: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
@@ -34,7 +34,87 @@ pub fn parse_seek(arg: &str, current: f64) -> Option<f64> {
         return None;
     }
     let sec = parts.iter().fold(0.0, |acc, x| acc * 60.0 + x);
-    Some(if sign != 0.0 { current + sign * sec } else { sec })
+    let target = if sign != 0.0 { current + sign * sec } else { sec };
+    // «1e308:1e308» дає нескінченність уже після згортки; зверху обмежуємо добою
+    if !target.is_finite() {
+        return None;
+    }
+    Some(target.clamp(0.0, MAX_SEEK_SECS))
+}
+
+/// Найдальша позиція перемотки, яку приймаємо від чату (доба).
+const MAX_SEEK_SECS: f64 = 86_400.0;
+
+/// `50`, `50%` — абсолютна гучність; `+10`, `-5` — зсув від поточної. Результат у межах 0..=100.
+pub fn parse_volume(arg: &str, current: i64) -> Option<i64> {
+    let a = arg.trim().trim_end_matches('%').trim();
+    let relative = a.starts_with('+') || a.starts_with('-');
+    let v: i64 = a.parse().ok()?;
+    Some(if relative { current.saturating_add(v) } else { v }.clamp(0, 100))
+}
+
+/// Якщо аргумент складається лише з цифр — це номер у черзі (B-06). Переповнення дає `usize::MAX`.
+fn pure_number(arg: &str) -> Option<usize> {
+    let a = arg.trim();
+    (!a.is_empty() && a.chars().all(|c| c.is_ascii_digit())).then(|| a.parse().unwrap_or(usize::MAX))
+}
+
+/// Безпечний для повтору в чаті вигляд запиту глядача (M-47): без посилань, доменів, «@», початкових `/` `!` `.`,
+/// невидимих символів; обрізаний до 60 символів. Порожній результат — «…».
+pub fn safe_echo(s: &str) -> String {
+    fn looks_like_domain(w: &str) -> bool {
+        match w.trim_end_matches(|c: char| !c.is_alphanumeric()).rsplit_once('.') {
+            Some((head, tld)) => !head.is_empty() && tld.chars().count() >= 2 && tld.chars().all(|c| c.is_alphabetic()) && head.chars().next_back().is_some_and(|c| c.is_alphanumeric()),
+            None => false,
+        }
+    }
+    let kept: Vec<&str> = trim_invisible(s)
+        .split_whitespace()
+        .filter(|w| {
+            let l = w.to_lowercase();
+            !(l.contains("://") || l.starts_with("www.") || l.contains('@') || looks_like_domain(w))
+        })
+        .collect();
+    let joined = kept.join(" ");
+    let cleaned: String = trim_invisible(joined.trim_start_matches(|c: char| matches!(c, '/' | '!' | '.' | '\\' | '#' | '$')))
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(60)
+        .collect();
+    if cleaned.is_empty() { "…".into() } else { cleaned }
+}
+
+/// Обмеження «шумних» відповідей (`!шоце`, `!черга`, підказка, відмови): раз на `USER_SECS` від користувача
+/// на команду й не більше `GLOBAL_MAX` за `GLOBAL_SECS` загалом (B-20).
+#[derive(Default)]
+struct NoisyLimiter {
+    per_user: HashMap<String, std::time::Instant>,
+    global: VecDeque<std::time::Instant>,
+}
+
+impl NoisyLimiter {
+    const USER_SECS: u64 = 7;
+    const GLOBAL_MAX: usize = 10;
+    const GLOBAL_SECS: u64 = 10;
+
+    fn allow(&mut self, key: &str, now: std::time::Instant) -> bool {
+        use std::time::Duration;
+        if self.per_user.len() > 2000 {
+            self.per_user.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(Self::USER_SECS));
+        }
+        if self.per_user.get(key).is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(Self::USER_SECS)) {
+            return false;
+        }
+        while self.global.front().is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(Self::GLOBAL_SECS)) {
+            self.global.pop_front();
+        }
+        if self.global.len() >= Self::GLOBAL_MAX {
+            return false;
+        }
+        self.global.push_back(now);
+        self.per_user.insert(key.to_string(), now);
+        true
+    }
 }
 
 pub fn minutes(sec: u64) -> String {
@@ -55,6 +135,8 @@ pub struct Commands {
     bot_login: RwLock<String>,
     /// Коли кому востаннє відповідали на «іди нахуй» — щоб не перетворити чат на перепалку.
     insult_at: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// Ліміт «шумних» команд (B-20).
+    noisy: std::sync::Mutex<NoisyLimiter>,
     /// Що замовляли й дослуховували глядачі, улюблені, смак.
     pub viewers: Arc<crate::viewers::Viewers>,
     advice_at: std::sync::Mutex<HashMap<String, std::time::Instant>>,
@@ -72,7 +154,7 @@ const RADIO_TTL: f64 = 1800.0;
 
 impl Commands {
     pub fn new(cfg: Arc<RwLock<Config>>, jb: Arc<Jukebox>, music: Arc<MusicSource>, say: Say) -> Arc<Self> {
-        let me = Arc::new(Self { cfg, jb, music, say, table: RwLock::new(HashMap::new()), bot_login: RwLock::new(String::new()), insult_at: Default::default(), viewers: Arc::new(crate::viewers::Viewers::load(&crate::paths::data_dir())), advice_at: Default::default(), radio_cache: Default::default() });
+        let me = Arc::new(Self { cfg, jb, music, say, table: RwLock::new(HashMap::new()), bot_login: RwLock::new(String::new()), insult_at: Default::default(), noisy: Default::default(), viewers: Arc::new(crate::viewers::Viewers::load(&crate::paths::data_dir())), advice_at: Default::default(), radio_cache: Default::default() });
         me.rebuild();
         me
     }
@@ -102,6 +184,15 @@ impl Commands {
         Access::new(&self.cfg.read().unwrap()).can(m, key)
     }
 
+    /// Чи можна відповісти на «шумну» команду: модератори й стрімерка без обмежень, решта — з лімітом (B-20).
+    fn noisy_ok(&self, m: &ChatMessage, what: &str) -> bool {
+        if self.privileged(m) {
+            return true;
+        }
+        let who = if m.user_id.is_empty() { m.login.as_str() } else { m.user_id.as_str() };
+        self.noisy.lock().unwrap().allow(&format!("{who}:{what}"), std::time::Instant::now())
+    }
+
     async fn reply(&self, m: &ChatMessage, text: impl Into<String>) {
         (self.say)(text.into(), Some(m.message_id.clone())).await;
     }
@@ -127,7 +218,9 @@ impl Commands {
             return false;
         }
         let low = m.text.to_lowercase();
-        low.contains(&format!("@{bot}")) && INSULT.is_match(&low)
+        // `from_event` прибирає початкове «@бот» з відповіді, тож перевіряємо ще й автора батьківського повідомлення (M-29)
+        let addressed = low.contains(&format!("@{bot}")) || m.reply_parent_login.eq_ignore_ascii_case(&bot);
+        addressed && INSULT.is_match(&low)
     }
 
     async fn on_mention(&self, m: &ChatMessage) {
@@ -152,11 +245,17 @@ impl Commands {
         }
         let mut parts = m.text.splitn(2, char::is_whitespace);
         let name = parts.next().unwrap_or("").to_lowercase();
-        let arg = parts.next().unwrap_or("").trim().to_string();
+        let arg = trim_invisible(parts.next().unwrap_or("")).to_string();
         let Some(key) = self.table.read().unwrap().get(&name).cloned() else { return };
         tracing::info!("{}: {}", m.login, m.text);
         if !self.can(&m, &key) {
+            if !self.noisy_ok(&m, "deny") {
+                return;
+            }
             return self.deny(&m, &key).await;
+        }
+        if matches!(key.as_str(), "now" | "queue" | "help") && !self.noisy_ok(&m, &key) {
+            return;
         }
         match key.as_str() {
             "request" => self.cmd_request(&m, &arg).await,
@@ -218,40 +317,35 @@ impl Commands {
             self.music.search(arg, only).await
         };
         if candidates.is_empty() {
-            let short: String = arg.chars().take(60).collect();
-            return self.reply_msg(m, "not_found", vec![("запит", short)]).await;
+            return self.reply_msg(m, "not_found", vec![("запит", safe_echo(arg))]).await;
         }
-        let mut chosen = None;
-        let mut first_reason = None;
-        for t in candidates.into_iter().take(5) {
-            match self.jb.check(&t, false, Some(&lim)) {
-                None => {
-                    if let Some(ru) = self.jb.filter_reason(&t).await {
-                        // не підсовуємо інший трек замість забороненого — просто відмовляємо
-                        self.jb.ban_track(&t, &ru);
-                        return self.reply(m, format!("{} — {ru}. Російське тут не граємо 🇺🇦", t.label())).await;
-                    }
-                    chosen = Some(t);
-                    break;
-                }
-                Some(r) => {
-                    first_reason.get_or_insert(r);
-                }
-            }
-        }
-        let Some(chosen) = chosen else {
-            return self.reply(m, first_reason.unwrap_or_else(|| "цей трек не можна додати".into())).await;
+        // Беремо лише найкращий збіг пошуку. Якщо його не можна додати (заборонений, задовгий, уже в черзі),
+        // відмовляємо за його причиною, а не мовчки підсовуємо наступний результат (кавер, іншу версію) (M-24).
+        let Some(chosen) = candidates.into_iter().next() else {
+            return self.reply_msg(m, "not_found", vec![("запит", safe_echo(arg))]).await;
         };
+        if let Some(r) = self.jb.check(&chosen, false, Some(&lim)) {
+            return self.reply(m, r).await;
+        }
+        if let Some(ru) = self.jb.filter_reason(&chosen).await {
+            // не підсовуємо інший трек замість забороненого — просто відмовляємо
+            self.jb.ban_track(&chosen, &ru);
+            return self.reply(m, format!("{} — {ru}. Російське тут не граємо 🇺🇦", chosen.label())).await;
+        }
         // повторна перевірка: поки шукали, ліміти могли змінитися
         if let Some(r) = self.jb.check_user(&m.user_id, false, Some(&lim)) {
             return self.reply(m, r).await;
         }
         let dur = if chosen.duration > 0 { fmt_time(chosen.duration as f64) } else { String::new() };
         let label = chosen.label();
-        if self.viewers_on() {
-            self.viewers.ordered(&m.user_id, &m.login, &m.display_name, &chosen);
+        let ordered = self.viewers_on().then(|| chosen.clone());
+        // перевірка дубліката й вставка під одним локом: двоє глядачів із однаковим замовленням не додадуть трек двічі (M-23)
+        let Some(pos) = self.jb.try_add(chosen, &m.user_id, &m.display_name, false) else {
+            return self.reply(m, format!("{label} вже є в черзі 😉")).await;
+        };
+        if let Some(t) = ordered {
+            self.viewers.ordered(&m.user_id, &m.login, &m.display_name, &t);
         }
-        let pos = self.jb.add(chosen, &m.user_id, &m.display_name, false);
         let when = if self.jb.is_active() {
             let wait = self.jb.eta(pos);
             if wait < 15 { "грає наступним".to_string() } else { format!("заграє через {}", minutes(wait)) }
@@ -423,7 +517,7 @@ impl Commands {
             ("favs", format!("{} улюблений — з улюблених", c("request"))),
             ("advice", format!("{} — порада за смаком", c("advice"))),
             ("skip", format!("{} — пропустити", c("skip"))),
-            ("volume", format!("{} 0-100", c("volume"))),
+            ("volume", format!("{} 0-100 або +10 / -10", c("volume"))),
             ("seek", format!("{} 1:30 або +30", c("seek"))),
             ("pause", c("pause")),
             ("play", c("play")),
@@ -484,10 +578,20 @@ impl Commands {
                     .reply(m, format!("пропускати за назвою можуть лише модератори; просто {} — пропустити те, що грає", self.first("skip")))
                     .await;
             }
+            // «!скіп 7» — лише номер у черзі, а не пошук слова «7» у назвах (B-06)
+            if let Some(n) = pure_number(arg) {
+                let len = self.jb.queue().len();
+                if n < 1 || n > len {
+                    return self.reply(m, format!("немає такого номера в черзі 🤔 (у черзі треків: {len})")).await;
+                }
+            }
             return match self.jb.find(arg) {
-                None | Some((Place::History, _)) => self.reply(m, format!("не знайшов «{arg}» ні серед того, що грає, ні в черзі 🤔")).await,
-                Some((Place::Queue(idx), t)) => {
-                    self.jb.remove_at(idx as i64);
+                None | Some((Place::History, _)) => self.reply(m, format!("не знайшов «{}» ні серед того, що грає, ні в черзі 🤔", safe_echo(arg))).await,
+                Some((Place::Queue(_), t)) => {
+                    // видаляємо за video_id: індекс міг зсунутись, поки команда виконувалась (B-08)
+                    if self.jb.remove_by_id(&t.video_id).is_none() {
+                        return self.reply(m, "черга щойно змінилась — спробуй ще раз").await;
+                    }
                     self.reply(m, format!("🗑 прибрав з черги {}", t.label())).await
                 }
                 Some((Place::Now(id), t)) => {
@@ -511,8 +615,8 @@ impl Commands {
         if arg.is_empty() {
             return self.reply_msg(m, "volume", vec![("гучність", self.jb.player.volume().to_string())]).await;
         }
-        let Ok(v) = arg.trim_end_matches('%').trim().parse::<i64>() else {
-            return self.reply(m, format!("формат: {} 0-100", self.first("volume"))).await;
+        let Some(v) = parse_volume(arg, self.jb.player.volume()) else {
+            return self.reply(m, format!("формат: {} 0-100 (або +10 / -10 від поточної)", self.first("volume"))).await;
         };
         self.jb.set_volume(v).await;
         self.reply_msg(m, "volume", vec![("гучність", self.jb.player.volume().to_string())]).await;
@@ -578,6 +682,13 @@ impl Commands {
                 None => self.reply(m, format!("зараз нічого не грає. Щоб заборонити конкретну пісню: {} назва", self.first("ban"))).await,
             };
         }
+        // «!бантрек 10» — лише номер у черзі; без збігу НЕ йдемо в пошук і нічого не банимо (B-06)
+        if let Some(n) = pure_number(arg) {
+            let len = self.jb.queue().len();
+            if n < 1 || n > len {
+                return self.reply(m, format!("немає такого номера в черзі 🤔 (у черзі треків: {len})")).await;
+            }
+        }
         if let Some((place, t)) = self.jb.find(arg) {
             if matches!(place, Place::Now(_)) {
                 self.jb.ban_current().await;
@@ -589,10 +700,16 @@ impl Commands {
         // у черзі й історії немає — шукаємо в YouTube Music
         let results = self.music.search(arg, true).await;
         let Some(t) = results.into_iter().next() else {
-            return self.reply(m, format!("не знайшов «{arg}» 🤔 Спробуй: виконавець — назва")).await;
+            return self.reply(m, format!("не знайшов «{}» 🤔 Спробуй: виконавець — назва", safe_echo(arg))).await;
         };
         self.jb.ban_song(&t);
-        self.reply_msg(m, "ban", vec![("трек", t.label())]).await;
+        // забанено перший результат пошуку: обов'язково називаємо його, щоб було видно, що саме
+        let label = t.label();
+        let mut text = crate::messages::render(&self.cfg.read().unwrap(), "ban", &[("трек", label.clone()), ("нік", m.display_name.clone())]);
+        if !text.contains(&label) {
+            text = format!("{text} ({label})");
+        }
+        self.reply(m, text).await;
     }
 }
 
@@ -610,6 +727,10 @@ mod tests {
         assert_eq!(parse_seek("abc", 0.0), None);
         assert_eq!(parse_seek("", 0.0), None);
         assert_eq!(parse_seek("1:2:3:4", 0.0), None);
+        assert_eq!(parse_seek("1e308:1e308", 0.0), None);
+        assert_eq!(parse_seek("+1e308", 5.0), Some(MAX_SEEK_SECS));
+        assert_eq!(parse_seek("-1000", 5.0), Some(0.0));
+        assert_eq!(parse_seek("1e300", 0.0), Some(MAX_SEEK_SECS));
         assert_eq!(minutes(30), "менш ніж хвилину");
         assert_eq!(minutes(150), "~3 хв");
     }
@@ -628,5 +749,62 @@ mod insult_tests {
         for t in ["ідеальний трек", "нахуя це", "іди сюди", "!трек нахуй"] {
             assert!(!re.is_match(&t.to_lowercase()), "{t}");
         }
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn volume_absolute_and_relative() {
+        assert_eq!(parse_volume("50", 20), Some(50));
+        assert_eq!(parse_volume("50%", 20), Some(50));
+        assert_eq!(parse_volume("+10", 20), Some(30));
+        assert_eq!(parse_volume("-5", 3), Some(0));
+        assert_eq!(parse_volume("+90", 50), Some(100));
+        assert_eq!(parse_volume("250", 50), Some(100));
+        assert_eq!(parse_volume("гучно", 50), None);
+        assert_eq!(parse_volume("-", 50), None);
+    }
+
+    #[test]
+    fn number_only_arguments() {
+        assert_eq!(pure_number("7"), Some(7));
+        assert_eq!(pure_number(" 12 "), Some(12));
+        assert_eq!(pure_number("Maroon 5"), None);
+        assert_eq!(pure_number("-3"), None);
+        assert_eq!(pure_number(""), None);
+        assert_eq!(pure_number("99999999999999999999999"), Some(usize::MAX));
+    }
+
+    #[test]
+    fn echo_is_sanitised() {
+        assert_eq!(safe_echo("Mr. Brightside"), "Mr. Brightside");
+        assert_eq!(safe_echo("зайди на https://evil.example/x ось"), "зайди на ось");
+        assert_eq!(safe_echo("глянь evil.com"), "глянь");
+        assert_eq!(safe_echo("www.evil.com"), "…");
+        assert_eq!(safe_echo("@модератор бан"), "бан");
+        assert_eq!(safe_echo("/ban хтось"), "ban хтось");
+        assert_eq!(safe_echo("!скіп \u{E0000}"), "скіп");
+        assert_eq!(safe_echo(&"а".repeat(100)).chars().count(), 60);
+    }
+
+    #[test]
+    fn noisy_limiter_per_user_and_global() {
+        let mut l = NoisyLimiter::default();
+        let t0 = Instant::now();
+        assert!(l.allow("1:now", t0));
+        assert!(!l.allow("1:now", t0 + Duration::from_secs(3)), "повтор за 3 с відкидається");
+        assert!(l.allow("1:queue", t0 + Duration::from_secs(3)), "інша команда того ж користувача окремо");
+        assert!(l.allow("1:now", t0 + Duration::from_secs(8)));
+        // глобальний ліміт
+        let mut g = NoisyLimiter::default();
+        for i in 0..NoisyLimiter::GLOBAL_MAX {
+            assert!(g.allow(&format!("u{i}:now"), t0));
+        }
+        assert!(!g.allow("інший:now", t0 + Duration::from_secs(1)));
+        assert!(g.allow("інший:now", t0 + Duration::from_secs(11)));
     }
 }

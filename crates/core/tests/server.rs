@@ -1,10 +1,31 @@
 //! Перевірка API застосунку: ті самі запити, що надсилають сторінки web/*.html.
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use pipabobik_core::app::{Bot, BotOptions};
 use pipabobik_core::config::load_config;
 use serde_json::{json, Value};
+
+static SETUP: Once = Once::new();
+/// Тести йдуть по одному: у них спільні `data/` і змінні середовища процесу.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Один раз на процес: спільний корінь бота (PIPABOBIK_ROOT) і заборона виходу в мережу.
+/// Змінні середовища виставляються лише тут і лише раз, а не в кожному тесті з паралельних потоків.
+fn setup() -> std::path::PathBuf {
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("server-tests");
+    SETUP.call_once(|| {
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("PIPABOBIK_ROOT", &root);
+        // жодних справжніх запитів (MusicBrainz, GitHub): усе зовнішнє одразу отримує «з'єднання відхилено»,
+        // а локальний сервер тесту (127.0.0.1) іде напряму
+        std::env::set_var("ALL_PROXY", "http://127.0.0.1:9");
+        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9");
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
+    });
+    root
+}
 
 struct T {
     base: String,
@@ -12,22 +33,25 @@ struct T {
     http: reqwest::Client,
     bot: Arc<Bot>,
     _dir: tempfile::TempDir,
+    _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl T {
     async fn new(config: &str) -> T {
+        let serial = SERIAL.lock().await;
+        let root = setup();
+        // чистий data/ для кожного тесту (черга, бан-лист, ключ панелі тощо не переходять між тестами)
+        let _ = std::fs::remove_dir_all(root.join("data"));
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
         std::fs::write(&cfg_path, config).unwrap();
-        // шляхи бота відносно PIPABOBIK_ROOT; кожен тест — у своїй папці (тести йдуть в одному процесі)
-        std::env::set_var("PIPABOBIK_ROOT", dir.path());
         let cfg = load_config(&cfg_path).unwrap();
         let bot = Bot::new(cfg, BotOptions::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = pipabobik_core::server::router(bot.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        T { base, key: bot.key.clone(), http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap(), bot, _dir: dir }
+        T { base, key: bot.key.clone(), http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap(), bot, _dir: dir, _serial: serial }
     }
 
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {

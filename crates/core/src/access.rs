@@ -121,14 +121,24 @@ pub fn default_permissions(rules: Option<&Value>) -> Map<String, Value> {
     m
 }
 
-fn num(v: Option<&Value>, default: u64) -> u64 {
+/// Число-ліміт із конфігу. Немає ключа — `missing`; є, але сміття (не число, null, від'ємне, нескінченне) — `invalid`.
+/// Раніше сміття мовчки ставало 0 («без обмежень»).
+fn num_or(v: Option<&Value>, missing: u64, invalid: u64) -> u64 {
+    let from_f64 = |f: f64| if f.is_finite() && f >= 0.0 { f as u64 } else { invalid };
     match v {
-        Some(Value::Number(n)) => n.as_f64().map(|f| f.max(0.0) as u64).unwrap_or(default),
-        Some(Value::String(s)) => s.trim().parse::<f64>().map(|f| f.max(0.0) as u64).unwrap_or(0),
-        Some(Value::Bool(b)) => *b as u64,
-        None => default,
-        _ => 0,
+        None => missing,
+        Some(Value::Number(n)) => n.as_f64().map(from_f64).unwrap_or(invalid),
+        Some(Value::String(s)) => s.trim().parse::<f64>().map(from_f64).unwrap_or(invalid),
+        _ => invalid,
     }
+}
+
+fn num(v: Option<&Value>, default: u64) -> u64 {
+    num_or(v, default, default)
+}
+
+fn base_num(base: &Value, key: &str) -> u64 {
+    base.get(key).and_then(|v| v.as_u64()).unwrap_or(0)
 }
 
 pub fn normalize_limits(raw: Option<&Value>) -> Value {
@@ -141,9 +151,9 @@ pub fn normalize_limits(raw: Option<&Value>) -> Value {
             role.clone(),
             json!({
                 "custom": get("custom").and_then(|v| v.as_bool()).unwrap_or(false),
-                "max_per_user": num(get("max_per_user"), 0),
-                "cooldown": num(get("cooldown"), 0),
-                "max_duration": num(get("max_duration"), 0),
+                "max_per_user": num_or(get("max_per_user"), 0, base_num(base, "max_per_user")),
+                "cooldown": num_or(get("cooldown"), 0, base_num(base, "cooldown")),
+                "max_duration": num_or(get("max_duration"), 0, base_num(base, "max_duration")),
                 "bypass_queue": get("bypass_queue").and_then(|v| v.as_bool()).unwrap_or(false),
             }),
         );
@@ -153,9 +163,9 @@ pub fn normalize_limits(raw: Option<&Value>) -> Value {
 
 pub fn limits_for_all(rules: &Value) -> Limits {
     Limits {
-        max_per_user: num(rules.get("max_per_user"), 0),
-        cooldown: num(rules.get("cooldown"), 0),
-        max_duration: num(rules.get("max_duration"), 0),
+        max_per_user: num_or(rules.get("max_per_user"), 0, 2),
+        cooldown: num_or(rules.get("cooldown"), 0, 30),
+        max_duration: num_or(rules.get("max_duration"), 0, 420),
         bypass_queue: false,
     }
 }
@@ -252,5 +262,29 @@ impl<'a> Access<'a> {
             });
         }
         best.unwrap_or_else(|| limits_for_all(&self.cfg.raw["rules"]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn garbage_limits_are_not_unlimited() {
+        // немає ключа — як і раніше 0; сміття — безпечне типове значення
+        assert_eq!(num(None, 0), 0);
+        assert_eq!(num(Some(&json!("12")), 0), 12);
+        assert_eq!(num(Some(&json!(7.9)), 0), 7);
+        assert_eq!(num(Some(&json!("abc")), 5), 5);
+        assert_eq!(num(Some(&Value::Null), 5), 5);
+        assert_eq!(num(Some(&json!(-3)), 5), 5);
+        assert_eq!(num(Some(&json!("-3")), 5), 5);
+        let l = limits_for_all(&json!({"max_per_user": "багато", "cooldown": null, "max_duration": -1}));
+        assert_eq!((l.max_per_user, l.cooldown, l.max_duration), (2, 30, 420));
+        let l = limits_for_all(&json!({}));
+        assert_eq!((l.max_per_user, l.cooldown, l.max_duration), (0, 0, 0));
+        let n = normalize_limits(Some(&json!({"subs": {"custom": true, "max_per_user": "x", "cooldown": -5}})));
+        assert_eq!(n["subs"]["max_per_user"], json!(3));
+        assert_eq!(n["subs"]["cooldown"], json!(15));
     }
 }

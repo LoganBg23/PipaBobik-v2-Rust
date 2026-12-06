@@ -173,7 +173,7 @@
     for (let i = 0; i < 60; i++) {
       await sleep(700);
       try {
-        const s = await (await fetch("/api/state")).json();
+        const s = await (await fetch("/api/state", { headers: { "X-Pipabobik-Key": key } })).json();
         if (s.boot && s.boot !== oldBoot) return s;
       } catch {}
     }
@@ -183,7 +183,7 @@
     for (;;) {
       await sleep(2000);
       try {
-        const s = await (await fetch("/api/state")).json();
+        const s = await (await fetch("/api/state", { headers: { "X-Pipabobik-Key": key } })).json();
         if (s.health && s.health.twitch) return showLogin(true);
       } catch {}
     }
@@ -199,7 +199,7 @@
     $("save").disabled = true;
     say("Зберігаю…");
     try {
-      const before = await (await fetch("/api/state")).json().catch(() => ({}));
+      const before = await (await fetch("/api/state", { headers: { "X-Pipabobik-Key": key } })).json().catch(() => ({}));
       await api("/api/setup", {
         channel: $("channel").value, client_id: $("client_id").value, client_secret: $("client_secret").value,
         cookies_from_browser: $("browser").value, fallback_playlist: $("fallback").value,

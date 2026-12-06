@@ -51,12 +51,26 @@ pub fn render(cfg: &Config, key: &str, vars: &[(&str, String)]) -> String {
     fill(&tpl, vars)
 }
 
-/// Підставляє {змінні} і прибирає те, що лишилось порожнім: «()», «[ / ]», подвійні пробіли.
+/// Підставляє {змінні} за ОДИН прохід (значення не переглядаються повторно: назва треку з «{нік}» лишається буквальною)
+/// і прибирає те, що лишилось порожнім: «()», «[ / ]», подвійні пробіли. Задовгий текст обрізається з «…».
 pub fn fill(tpl: &str, vars: &[(&str, String)]) -> String {
-    let mut out = tpl.to_string();
-    for (k, v) in vars {
-        out = out.replace(&format!("{{{k}}}"), v);
+    let mut out = String::with_capacity(tpl.len() + 32);
+    let mut rest = tpl;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find('}').and_then(|close| vars.iter().find(|(k, _)| *k == &after[..close]).map(|(_, v)| (close, v))) {
+            Some((close, v)) => {
+                out.push_str(v);
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
     }
+    out.push_str(rest);
     for (from, to) in [(" / ]", "]"), ("[ / ", "["), (" ()", ""), ("()", ""), (" []", ""), ("[]", ""), (" · ·", " ·")] {
         out = out.replace(from, to);
     }
@@ -64,7 +78,13 @@ pub fn fill(tpl: &str, vars: &[(&str, String)]) -> String {
         out = out.replace("  ", " ");
     }
     let out = out.trim().trim_end_matches(" ·").trim();
-    out.chars().take(MAX_LEN).collect()
+    if out.chars().count() > MAX_LEN {
+        let mut cut: String = out.chars().take(MAX_LEN - 1).collect();
+        cut.push('…');
+        cut
+    } else {
+        out.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -77,6 +97,18 @@ mod tests {
         assert_eq!(fill(find("added").unwrap().default, &v), "🎶 додано Go_A — Шум — №2 у черзі, грає наступним");
         let v = [("трек", "X".to_string()), ("позиція", "0:10".into()), ("тривалість", String::new()), ("хто", "з плейлиста стримерки".into()), ("посилання", "u".into())];
         assert_eq!(fill(find("now").unwrap().default, &v), "🎧 зараз грає X [0:10] · з плейлиста стримерки → u");
+    }
+
+    #[test]
+    fn substitutes_in_one_pass_and_marks_truncation() {
+        // значення з «{нік}» не підставляється вдруге
+        let v = [("трек", "Пісня {нік}".to_string()), ("нік", "pipa".into())];
+        assert_eq!(fill("{трек} для {нік}", &v), "Пісня {нік} для pipa");
+        // невідома змінна й одинокі дужки лишаються як є
+        assert_eq!(fill("а {невідома} б { в", &v), "а {невідома} б { в");
+        let long = fill("{трек}", &[("трек", "я".repeat(MAX_LEN + 50))]);
+        assert_eq!(long.chars().count(), MAX_LEN);
+        assert!(long.ends_with('…'));
     }
 
     #[test]

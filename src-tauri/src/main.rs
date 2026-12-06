@@ -3,6 +3,7 @@
 //!   PipaBobik.exe                — вікно застосунку (запускає бота, якщо він ще не працює);
 //!   PipaBobik.exe --bot [--obs] [--live] [--paused] [-v]
 //!                                — сам бот без вікна (так його запускає скрипт OBS);
+//!   PipaBobik.exe --install      — вікно встановлення (mpv, Deno, yt-dlp, ярлики; його відкриває install.bat);
 //!   PipaBobik.exe --update …     — вікно «Оновлення pipabobik» (запускає бот кнопкою «Оновити»);
 //!   PipaBobik.exe --apply-update … — те саме для оновлення зі старих версій (2.0.1, 2.0.2);
 //!   PipaBobik.exe --uninstall    — видалити pipabobik (ярлик «Видалити pipabobik»).
@@ -19,7 +20,7 @@ use pipabobik_core::app::{open_url, setup_logging, Bot, BotOptions};
 use pipabobik_core::config::{load_config, Config};
 use pipabobik_core::system::ObsWatch;
 use pipabobik_core::uninstall::{self, ask, Answer, Buttons};
-use pipabobik_core::{paths, proc, updater};
+use pipabobik_core::{installer, paths, proc, updater};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::window::{Color, Effect, EffectState, EffectsBuilder};
 use tauri::{Manager, PhysicalPosition, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -29,8 +30,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     if has("--version") {
-        println!("PipaBobik {}", updater::version());
+        println!("pipabobik {}", updater::version());
         return;
+    }
+    if has("--install") {
+        std::process::exit(run_install_window());
     }
     if has("--update") || has("--apply-update") {
         std::process::exit(run_update_window(&args));
@@ -67,6 +71,7 @@ fn update_job(args: &[String]) -> updater::UpdateJob {
         obs_exe: arg_value(args, "--obs-exe"),
         bot_args: serde_json::from_str(&arg_value(args, "--bot-args")).unwrap_or_default(),
         staged: (!staged.is_empty()).then(|| PathBuf::from(staged)),
+        sha256: arg_value(args, "--sha256"),
     }
 }
 
@@ -168,6 +173,104 @@ fn run_update_window(args: &[String]) -> i32 {
         uninstall::delete_self_later();
     }
     if ok.load(Ordering::SeqCst) { 0 } else { 1 }
+}
+
+// ── вікно встановлення ──
+
+/// Вікно встановлення: вступ із кнопкою «Встановити», потім кроки з installer::run.
+/// Після успіху саме відкриває застосунок; якщо mpv не став — лишає вікно з поясненням.
+fn run_install_window() -> i32 {
+    let events: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let finished = Arc::new(AtomicBool::new(false));
+    let ok = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+
+    let (ev, fin, ok2, st2) = (events.clone(), finished.clone(), ok.clone(), started.clone());
+    let ctx = tauri::generate_context!();
+    let built = tauri::Builder::default()
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            WebviewWindowBuilder::new(app, "install", WebviewUrl::App("install.html".into()))
+                .title("Встановлення pipabobik")
+                .inner_size(460.0, 540.0)
+                .resizable(false)
+                .center()
+                .focused(true)
+                .background_color(Color(0x1c, 0x07, 0x16, 0xff))
+                .data_directory(std::env::temp_dir().join("pipabobik-install-webview"))
+                .initialization_script(BRIDGE)
+                .on_navigation(move |url| {
+                    if let Some(cmd) = bridge_cmd(url) {
+                        let win = handle.get_webview_window("install");
+                        match (cmd.as_str(), win) {
+                            ("ready", Some(w)) => {
+                                for e in ev.lock().unwrap().iter() {
+                                    let _ = w.eval(format!("window.upd && window.upd({e})"));
+                                }
+                            }
+                            ("start", Some(w)) => {
+                                if !st2.swap(true, Ordering::SeqCst) {
+                                    spawn_install(w, handle.clone(), ev.clone(), fin.clone(), ok2.clone());
+                                }
+                            }
+                            ("close", _) if fin.load(Ordering::SeqCst) => handle.exit(0),
+                            _ => {}
+                        }
+                        return false;
+                    }
+                    is_local(url)
+                })
+                .build()?;
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            // поки йде встановлення, вікно не закриваємо: недоставлений mpv = бот без музики
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if started.load(Ordering::SeqCst) && !finished.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.set_focus();
+                }
+            }
+        })
+        .build(ctx);
+    match built {
+        Ok(app) => app.run(|_, _| {}),
+        Err(e) => {
+            tracing::error!("Вікно встановлення не відкрилося: {e}");
+            return 1;
+        }
+    }
+    if ok.load(Ordering::SeqCst) { 0 } else { 1 }
+}
+
+/// Запускає установку у фоновому потоці й показує кроки у вікні.
+fn spawn_install(
+    win: WebviewWindow,
+    handle: tauri::AppHandle,
+    events: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    finished: Arc<AtomicBool>,
+    ok: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let ev = events.clone();
+        let emit = move |e: updater::Ev| {
+            let j = e.json();
+            ev.lock().unwrap().push(j.clone());
+            let _ = win.eval(format!("window.upd && window.upd({j})"));
+        };
+        let exe = std::env::current_exe().unwrap_or_default();
+        let root = paths::root().to_path_buf();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
+        let good = rt.block_on(installer::run(&exe, &root, emit));
+        ok.store(good, Ordering::SeqCst);
+        finished.store(true, Ordering::SeqCst);
+        if good {
+            // кілька секунд на прочитати «Готово», далі відкриваємо застосунок
+            std::thread::sleep(Duration::from_secs(3));
+            let _ = proc::spawn_detached(&exe, &[], &root);
+            handle.exit(0);
+        }
+    });
 }
 
 fn reqwest_client() -> pipabobik_core::Http {
@@ -575,10 +678,34 @@ fn run_panel() {
     let _ = closing;
 }
 
+/// Показує причину, чому бот не стартує, в заставці (index.html). Сторінка могла ще не завантажитись,
+/// тому текст виставляємо кілька разів.
+fn show_start_error(win: &WebviewWindow, err: &str) {
+    tracing::error!("Помилка в config.toml: {err}");
+    show_window_message(win, &format!("Бот не запустився.\n{err}\n\nВиправте config.toml і відкрийте pipabobik знову."));
+}
+
+/// Показує довільний текст у вікні-заставці замість «Запускаю бота…».
+fn show_window_message(win: &WebviewWindow, text: &str) {
+    let js = format!(
+        "(()=>{{const t=document.getElementById('t');if(t){{t.style.whiteSpace='pre-wrap';t.textContent={};}}const s=document.querySelector('small');if(s)s.textContent='';}})()",
+        serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into())
+    );
+    for _ in 0..8 {
+        let _ = win.eval(js.clone());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// Запускає бота (якщо треба), відкриває застосунок і стежить, чи живі бот і OBS.
 fn panel_worker(app: tauri::AppHandle, win: WebviewWindow, port: u16) {
     let obs = ObsWatch::default();
     if !bot_running(port) {
+        // зламаний config.toml: бот не стартує, тож пояснюємо причину замість порожньої сторінки
+        if let Err(e) = load_config(&paths::config_path()) {
+            show_start_error(&win, &e.to_string());
+            return;
+        }
         // OBS міг якраз запускати бота — даємо йому кілька секунд
         let end = Instant::now() + Duration::from_secs(6);
         while Instant::now() < end && !bot_running(port) {
@@ -703,11 +830,23 @@ fn uninstall() -> i32 {
         a.push("--keep-data".into());
     }
     let tmp = std::env::temp_dir();
+    // дозвіл на видалення цієї папки: без нього копія з TEMP нічого не видаляє (див. uninstall_run)
+    let _ = std::fs::write(uninstall_permit(std::process::id()), root.to_string_lossy().as_bytes());
     if let Err(e) = proc::spawn_detached(&copy, &a, &tmp) {
         ask(TITLE, &format!("Не вдалося почати видалення: {e}"), Buttons::Ok);
         return 1;
     }
     0
+}
+
+/// Файл-дозвіл у TEMP: його пише крок 1 після підтвердження людини, а читає й видаляє крок 2.
+fn uninstall_permit(pid: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("pipabobik-uninstall-{pid}.ok"))
+}
+
+fn uninstall_same(text: &str, root: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    norm(std::path::Path::new(text.trim())) == norm(root)
 }
 
 /// Крок 2 (копія з TEMP): ярлики, реєстр, файли, повідомлення, самовидалення.
@@ -718,6 +857,14 @@ fn uninstall_run(args: &[String]) -> i32 {
         return 1;
     }
     let pid: u32 = arg_value(args, "--pid").parse().unwrap_or(0);
+    // видаляємо лише ту папку, яку людина підтвердила кроком 1 (інакше будь-хто міг би
+    // запустити `--uninstall-run --target X` і стерти довільну теку з PipaBobik.exe)
+    let permit = uninstall_permit(pid);
+    let allowed = std::fs::read_to_string(&permit).map(|t| uninstall_same(&t, &root)).unwrap_or(false);
+    let _ = std::fs::remove_file(&permit);
+    if !allowed {
+        return 1;
+    }
     let _ = updater::wait_pid(pid, Duration::from_secs(15), &std::env::temp_dir());
     uninstall::kill_other_instances(&root);
     std::thread::sleep(Duration::from_millis(800)); // Windows відпускає файли не миттєво

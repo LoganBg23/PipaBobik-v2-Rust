@@ -1,10 +1,12 @@
-//! Ядро PipaBobik v2: черга, YouTube Music, mpv, чат Twitch, локальний сервер для застосунку й віджета.
+//! Ядро pipabobik v2: черга, YouTube Music, mpv, чат Twitch, локальний сервер для застосунку й віджета.
 
 pub mod access;
 pub mod app;
 pub mod commands;
 pub mod config;
 pub mod errors;
+pub mod fsutil;
+pub mod installer;
 pub mod jukebox;
 pub mod messages;
 pub mod music;

@@ -23,6 +23,8 @@ pub const RESUME_ATTEMPTS: usize = 2; // скільки разів продов�
 pub const SKIP_GUARD: Duration = Duration::from_secs(3); // повторний «скіп» без адресата одразу після попереднього не чіпає наступний трек
 pub const STREAM_TTL: f64 = 20.0 * 60.0; // скільки тримати наперед отримане посилання на аудіо
 pub const PREFETCH_AHEAD: usize = 2; // скільки наступних треків готувати заздалегідь
+const FALLBACK_RELOAD_SECS: f64 = 300.0; // як часто можна перезавантажувати фоновий плейлист
+const FALLBACK_RETRY_SECS: f64 = 30.0; // повтор, якщо список не завантажився
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Пряме посилання на аудіо, http-заголовки, тривалість.
@@ -166,6 +168,13 @@ struct St {
     streams: HashMap<String, (Stream, f64)>,
     stream_tasks: HashMap<String, StreamFut>,
     prefetch: Option<tokio::task::JoinHandle<()>>,
+    save_seq: u64, // номер останнього знімка стану для запису на диск
+}
+
+/// Знімок стану для запису на диск: робиться під локом, пишеться вже без нього.
+struct Snapshot {
+    seq: u64,
+    files: Vec<(&'static str, String)>,
 }
 
 pub struct Jukebox {
@@ -174,6 +183,8 @@ pub struct Jukebox {
     pub player: Arc<dyn Playback>,
     data_dir: PathBuf,
     st: Mutex<St>,
+    /// Номер останнього записаного знімка: старіший знімок не перезапише новіший.
+    written: Mutex<u64>,
     active: watch::Sender<bool>,
     wake: watch::Sender<u64>,
     changes: watch::Sender<u64>,
@@ -192,6 +203,7 @@ impl Jukebox {
             player,
             data_dir,
             st: Mutex::new(St::default()),
+            written: Mutex::new(0),
             active: watch::channel(false).0,
             wake: watch::channel(0).0,
             changes: watch::channel(0).0,
@@ -216,9 +228,35 @@ impl Jukebox {
         self.data_dir.join(name)
     }
 
-    fn load(&self) {
-        let mut st = self.st.lock().unwrap();
-        let read = |n: &str| std::fs::read_to_string(self.file(n)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    /// Замок стану. Отруєний Mutex не вбиває весь Jukebox: дані лишаються цілими, бо ми не панікуємо під guard.
+    fn lock_st(&self) -> std::sync::MutexGuard<'_, St> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Читає чергу, бан-лист та інший збережений стан з диска. Повторний виклик безпечний.
+    pub fn load(&self) {
+        let mut st = self.lock_st();
+        // відсутній файл — це «порожньо»; пошкоджений — зберігаємо копію .bad, щоб перший запис його не стер
+        let read = |n: &str| -> Option<Value> {
+            let path = self.file(n);
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => {
+                    tracing::error!("Не вдалося прочитати {n}: {e}");
+                    crate::fsutil::quarantine(&path);
+                    return None;
+                }
+            };
+            match serde_json::from_str::<Value>(&text) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    let saved = crate::fsutil::quarantine(&path);
+                    tracing::error!("{n} пошкоджений ({e}); {}", if saved { "копію збережено як .bad" } else { "копію зберегти не вдалося" });
+                    None
+                }
+            }
+        };
         if let Some(Value::Array(a)) = read("queue.json") {
             st.queue = a.iter().filter_map(Track::from_json).collect();
             for t in st.queue.iter_mut() {
@@ -250,12 +288,13 @@ impl Jukebox {
     }
 
     pub fn save(&self) {
-        let st = self.st.lock().unwrap();
-        self.save_locked(&st);
+        let snap = self.snapshot(&mut self.lock_st());
+        self.flush(snap);
     }
 
-    fn save_locked(&self, st: &St) {
-        let _ = std::fs::create_dir_all(&self.data_dir);
+    /// Знімок для запису. Викликається під локом (швидко, без вводу-виводу); сам запис — `flush` уже без лока.
+    fn snapshot(&self, st: &mut St) -> Snapshot {
+        st.save_seq += 1;
         let mut items = st.queue.clone();
         if let Some((_, now)) = &st.now {
             // якщо бота закривають посеред треку — не губимо його
@@ -274,17 +313,29 @@ impl Jukebox {
         for id in ids {
             meta.insert(id.clone(), json!(st.banned_meta.get(id).cloned().unwrap_or_else(|| id.clone())));
         }
-        let write = |n: &str, v: Value| {
-            let path = self.file(n);
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, v.to_string()).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+        Snapshot {
+            seq: st.save_seq,
+            files: vec![
+                ("queue.json", Value::Array(items.iter().map(Track::to_json).collect()).to_string()),
+                ("banned.json", Value::Object(meta).to_string()),
+                ("allowed.json", sorted(&st.allowed_ids).to_string()),
+                ("liked.json", sorted(&st.liked_ids).to_string()),
+            ],
+        }
+    }
+
+    /// Пише знімок на диск атомарно (tmp → sync → rename). Старіший знімок не перезаписує новіший.
+    fn flush(&self, snap: Snapshot) {
+        let mut last = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        if snap.seq <= *last {
+            return;
+        }
+        *last = snap.seq;
+        for (name, data) in snap.files {
+            if let Err(e) = crate::fsutil::atomic_write(&self.file(name), data.as_bytes()) {
+                tracing::warn!("Не вдалося зберегти {name}: {e}");
             }
-        };
-        write("queue.json", Value::Array(items.iter().map(Track::to_json).collect()));
-        write("banned.json", Value::Object(meta));
-        write("allowed.json", sorted(&st.allowed_ids));
-        write("liked.json", sorted(&st.liked_ids));
+        }
     }
 
     /// Застосунок і віджет отримують новий стан.
@@ -300,16 +351,16 @@ impl Jukebox {
         *self.active.borrow()
     }
     pub fn now(&self) -> Option<(u64, Track)> {
-        self.st.lock().unwrap().now.clone()
+        self.lock_st().now.clone()
     }
     pub fn queue(&self) -> Vec<Track> {
-        self.st.lock().unwrap().queue.clone()
+        self.lock_st().queue.clone()
     }
     pub fn queue_len(&self) -> usize {
-        self.st.lock().unwrap().queue.len()
+        self.lock_st().queue.len()
     }
     pub fn is_liked(&self, vid: &str) -> bool {
-        self.st.lock().unwrap().liked_ids.contains(vid)
+        self.lock_st().liked_ids.contains(vid)
     }
 
     // ── правила ──
@@ -331,10 +382,16 @@ impl Jukebox {
             return Some(format!("{} позначений як Explicit — на цьому каналі такі не граємо", track.label()));
         }
         let max_d = limits.map(|l| l.max_duration).unwrap_or_else(|| self.rule_i("max_duration"));
-        if max_d > 0 && track.duration > max_d && !privileged {
-            return Some(format!("{} задовгий ({}), максимум {}", track.label(), fmt_time(track.duration as f64), fmt_time(max_d as f64)));
+        if max_d > 0 && !privileged {
+            if track.duration == 0 {
+                // невідома тривалість (лайв-стрім, результат пошуку без часу) не може обходити ліміт
+                return Some(format!("{} — невідома тривалість (можливо, пряма трансляція), а максимум {}", track.label(), fmt_time(max_d as f64)));
+            }
+            if track.duration > max_d {
+                return Some(format!("{} задовгий ({}), максимум {}", track.label(), fmt_time(track.duration as f64), fmt_time(max_d as f64)));
+            }
         }
-        let st = self.st.lock().unwrap();
+        let st = self.lock_st();
         if st.now.as_ref().map(|(_, t)| t.video_id == track.video_id).unwrap_or(false) || st.queue.iter().any(|t| t.video_id == track.video_id) {
             return Some(format!("{} вже є в черзі 😉", track.label()));
         }
@@ -347,8 +404,8 @@ impl Jukebox {
         }
         let lim = limits.copied().unwrap_or_else(|| crate::access::limits_for_all(&self.cfg.read().unwrap().raw["rules"]));
         let max_queue = self.cfg.read().unwrap().raw["rules"]["max_queue"].as_u64().unwrap_or(30) as usize;
-        let st = self.st.lock().unwrap();
-        if st.queue.len() >= max_queue && !lim.bypass_queue {
+        let st = self.lock_st();
+        if max_queue > 0 && st.queue.len() >= max_queue && !lim.bypass_queue {
             return Some("черга переповнена, спробуй трохи згодом 🙏".into());
         }
         if lim.max_per_user > 0 && st.queue.iter().filter(|t| t.requested_by_id == user_id).count() as u64 >= lim.max_per_user {
@@ -361,14 +418,27 @@ impl Jukebox {
         None
     }
 
-    pub fn add(self: &Arc<Self>, mut track: Track, user_id: &str, login: &str, front: bool) -> usize {
+    pub fn add(self: &Arc<Self>, track: Track, user_id: &str, login: &str, front: bool) -> usize {
+        self.add_inner(track, user_id, login, front, false).unwrap_or(0)
+    }
+
+    /// Як `add`, але трек, що вже є в черзі чи грає, не додається: перевірка й вставка під одним локом (M-23).
+    /// None — такий трек уже є.
+    pub fn try_add(self: &Arc<Self>, track: Track, user_id: &str, login: &str, front: bool) -> Option<usize> {
+        self.add_inner(track, user_id, login, front, true)
+    }
+
+    fn add_inner(self: &Arc<Self>, mut track: Track, user_id: &str, login: &str, front: bool, unique: bool) -> Option<usize> {
         track.requested_by = login.into();
         track.requested_by_id = user_id.into();
         track.source = "request".into();
         track.added_at = now_secs();
         let interrupt = self.rule_b("interrupt_fallback", true);
-        let (pos, fallback_now, playing) = {
-            let mut st = self.st.lock().unwrap();
+        let (pos, fallback_now, playing, snap) = {
+            let mut st = self.lock_st();
+            if unique && (st.now.as_ref().map(|(_, t)| t.video_id == track.video_id).unwrap_or(false) || st.queue.iter().any(|t| t.video_id == track.video_id)) {
+                return None;
+            }
             let pos = if front {
                 st.queue.insert(0, track);
                 1
@@ -378,9 +448,10 @@ impl Jukebox {
             };
             st.last_request.insert(user_id.into(), now_secs());
             let fb = st.now.as_ref().filter(|(_, t)| t.source == "fallback").map(|(id, _)| *id);
-            self.save_locked(&st);
-            (pos, fb, st.now.is_some())
+            let snap = self.snapshot(&mut st);
+            (pos, fb, st.now.is_some(), snap)
         };
+        self.flush(snap);
         // замовлення перебиває фонову музику
         if let (Some(id), true) = (fallback_now, interrupt) {
             let me = self.clone();
@@ -393,13 +464,13 @@ impl Jukebox {
             self.prefetch(); // цей трек скоро заграє — готуємо його заздалегідь
         }
         self.changed();
-        pos
+        Some(pos)
     }
 
     /// Скільки секунд до початку треку на позиції position (з 1).
     pub fn eta(&self, position: usize) -> u64 {
         let interrupt = self.rule_b("interrupt_fallback", true);
-        let st = self.st.lock().unwrap();
+        let st = self.lock_st();
         let mut sec = 0u64;
         if let Some((_, t)) = &st.now {
             if !(t.source == "fallback" && interrupt) {
@@ -414,43 +485,74 @@ impl Jukebox {
     }
 
     fn mutate<R>(&self, f: impl FnOnce(&mut St) -> R) -> R {
-        let r = {
-            let mut st = self.st.lock().unwrap();
+        let (r, snap) = {
+            let mut st = self.lock_st();
             let r = f(&mut st);
-            self.save_locked(&st);
-            r
+            (r, self.snapshot(&mut st))
         };
+        self.flush(snap);
         self.changed();
         r
     }
 
-    pub fn remove_last_by(&self, user_id: &str) -> Option<Track> {
-        let idx = self.st.lock().unwrap().queue.iter().rposition(|t| t.requested_by_id == user_id)?;
-        Some(self.mutate(|st| {
-            st.last_request.remove(user_id);
-            st.queue.remove(idx)
-        }))
+    /// Як `mutate`, але `None` від `f` означає «нічого не змінилось»: файл не пишемо, віджет не будимо.
+    fn mutate_opt<R>(&self, f: impl FnOnce(&mut St) -> Option<R>) -> Option<R> {
+        let (r, snap) = {
+            let mut st = self.lock_st();
+            let r = f(&mut st)?;
+            (r, self.snapshot(&mut st))
+        };
+        self.flush(snap);
+        self.changed();
+        Some(r)
     }
 
+    /// Прибирає останнє замовлення користувача. Кулдаун `last_request` не скидається:
+    /// інакше цикл «!трек X» / «!нетой» дає безкінечні пошуки (B-20).
+    pub fn remove_last_by(&self, user_id: &str) -> Option<Track> {
+        self.mutate_opt(|st| {
+            let idx = st.queue.iter().rposition(|t| t.requested_by_id == user_id)?;
+            Some(st.queue.remove(idx))
+        })
+    }
+
+    /// Видаляє трек за індексом: межі перевіряються й трек видаляється під одним локом (B-08).
     pub fn remove_at(&self, index: i64) -> Option<Track> {
-        if index < 0 || index as usize >= self.queue_len() {
-            return None;
-        }
-        Some(self.mutate(|st| st.queue.remove(index as usize)))
+        let idx = usize::try_from(index).ok()?;
+        self.mutate_opt(|st| (idx < st.queue.len()).then(|| st.queue.remove(idx)))
+    }
+
+    /// Видаляє трек за індексом лише якщо на цьому місці досі саме `video_id` (черга могла зсунутись).
+    pub fn remove_at_checked(&self, index: i64, video_id: &str) -> Option<Track> {
+        let idx = usize::try_from(index).ok()?;
+        self.mutate_opt(|st| (st.queue.get(idx)?.video_id == video_id).then(|| st.queue.remove(idx)))
+    }
+
+    /// Видаляє трек із черги за `video_id` (не залежить від зсуву індексів).
+    pub fn remove_by_id(&self, video_id: &str) -> Option<Track> {
+        self.mutate_opt(|st| {
+            let idx = st.queue.iter().position(|t| t.video_id == video_id)?;
+            Some(st.queue.remove(idx))
+        })
     }
 
     pub fn move_up(&self, index: i64) {
-        self.move_to(index, index - 1);
+        self.move_to(index, index.saturating_sub(1));
     }
 
     pub fn move_to(&self, index: i64, to: i64) {
-        let n = self.queue_len() as i64;
-        if (0..n).contains(&index) && (0..n).contains(&to) && index != to {
-            self.mutate(|st| {
-                let t = st.queue.remove(index as usize);
-                st.queue.insert(to as usize, t);
-            });
+        let (Ok(from), Ok(to)) = (usize::try_from(index), usize::try_from(to)) else { return };
+        if from == to {
+            return;
         }
+        self.mutate_opt(|st| {
+            if from >= st.queue.len() || to >= st.queue.len() {
+                return None;
+            }
+            let t = st.queue.remove(from);
+            st.queue.insert(to, t);
+            Some(())
+        });
     }
 
     pub fn clear(&self) {
@@ -492,7 +594,7 @@ impl Jukebox {
 
     /// Чому трек не можна грати через бан-лист (None — можна).
     pub fn banned_reason(&self, t: &Track) -> Option<String> {
-        let st = self.st.lock().unwrap();
+        let st = self.lock_st();
         if let Some(a) = Self::banned_artist(&st, t) {
             return Some(format!("виконавець {a} заборонений на каналі 🚫"));
         }
@@ -530,7 +632,7 @@ impl Jukebox {
     }
 
     pub fn is_banned(&self, track: &Track) -> bool {
-        Self::banned_in(&self.st.lock().unwrap(), track)
+        Self::banned_in(&self.lock_st(), track)
     }
 
     /// Забороняє пісню за назвою й виконавцем — разом з іншими версіями (кліп, lyric video, live).
@@ -547,18 +649,18 @@ impl Jukebox {
 
     /// Трек за id: черга, потім історія.
     pub fn find_by_id(&self, video_id: &str) -> Option<Track> {
-        let st = self.st.lock().unwrap();
+        let st = self.lock_st();
         st.queue.iter().chain(st.history.iter().rev()).find(|t| t.video_id == video_id).cloned()
     }
 
     /// Трек за назвою: спершу той, що грає, потім черга, потім нещодавно зіграні. «3» — третій у черзі.
     pub fn find(&self, query: &str) -> Option<(Place, Track)> {
-        let st = self.st.lock().unwrap();
+        let st = self.lock_st();
         let q = query.trim();
-        if let Ok(n) = q.parse::<usize>() {
-            if n >= 1 && n <= st.queue.len() {
-                return Some((Place::Queue(n - 1), st.queue[n - 1].clone()));
-            }
+        // аргумент з самих цифр — це лише номер у черзі; поза межами — «немає такого», а не пошук слова
+        if !q.is_empty() && q.chars().all(|c| c.is_ascii_digit()) {
+            let n: usize = q.parse().ok()?;
+            return (n >= 1 && n <= st.queue.len()).then(|| (Place::Queue(n - 1), st.queue[n - 1].clone()));
         }
         let words: Vec<String> = norm(q).split_whitespace().map(String::from).collect();
         if words.is_empty() {
@@ -598,7 +700,7 @@ impl Jukebox {
 
     /// Автофільтр (російська музика). Розбанені вручну треки пропускає.
     pub async fn filter_reason(&self, track: &Track) -> Option<String> {
-        if self.st.lock().unwrap().allowed_ids.contains(&track.video_id) {
+        if self.lock_st().allowed_ids.contains(&track.video_id) {
             return None;
         }
         let f = self.content_filter.lock().unwrap().clone()?;
@@ -611,13 +713,15 @@ impl Jukebox {
     }
 
     pub fn reset_fallback(&self) {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.lock_st();
         st.fallback.clear();
         st.fallback_loaded_at = 0.0;
         st.fallback_gen += 1;
         if let Some(h) = st.prefetch.take() {
             h.abort();
         }
+        drop(st);
+        self.wake(); // цикл у тиші одразу спробує завантажити список знову
     }
 
     // ── керування ──
@@ -627,7 +731,7 @@ impl Jukebox {
     /// інакше два «!скіп» поспіль чи подвійне натискання пропускають і наступний трек.
     pub async fn skip(&self, reason: &str, only: Option<u64>) -> Option<Track> {
         let cur = {
-            let mut st = self.st.lock().unwrap();
+            let mut st = self.lock_st();
             let (id, t) = st.now.clone()?;
             if only.is_some_and(|o| o != id) {
                 return None; // поки чекали, заграв інший трек — його не чіпаємо
@@ -646,12 +750,12 @@ impl Jukebox {
     }
 
     pub fn recently_skipped(&self) -> bool {
-        self.st.lock().unwrap().last_skip_at.is_some_and(|t| t.elapsed() < SKIP_GUARD)
+        self.lock_st().last_skip_at.is_some_and(|t| t.elapsed() < SKIP_GUARD)
     }
 
     // ── посилання на аудіо (з попереднім отриманням) ──
     fn stream_task(self: &Arc<Self>, track: &Track) -> StreamFut {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.lock_st();
         if let Some(f) = st.stream_tasks.get(&track.video_id) {
             return f.clone();
         }
@@ -660,7 +764,7 @@ impl Jukebox {
         // окрема задача: доробить, навіть якщо того, хто чекав, уже скасували
         let handle = tokio::spawn(async move {
             let res = me.music.resolve_stream(&t).await;
-            let mut st = me.st.lock().unwrap();
+            let mut st = me.lock_st();
             st.stream_tasks.remove(&t.video_id);
             if let Some(r) = &res {
                 st.streams.insert(t.video_id.clone(), (r.clone(), now_secs()));
@@ -675,14 +779,14 @@ impl Jukebox {
 
     /// Посилання на аудіо: готове з кешу, те, що вже отримується, або нове.
     async fn resolve(self: &Arc<Self>, track: &Track) -> Option<Stream> {
-        let hit = self.st.lock().unwrap().streams.remove(&track.video_id);
+        let hit = self.lock_st().streams.remove(&track.video_id);
         if let Some((s, at)) = hit {
             if now_secs() - at < STREAM_TTL {
                 return Some(s);
             }
         }
         let res = self.stream_task(track).await;
-        self.st.lock().unwrap().streams.remove(&track.video_id); // використали — наступного разу свіже
+        self.lock_st().streams.remove(&track.video_id); // використали — наступного разу свіже
         res
     }
 
@@ -690,7 +794,7 @@ impl Jukebox {
     pub fn prefetch(self: &Arc<Self>) {
         let me = self.clone();
         let h = tokio::spawn(async move { me.do_prefetch().await });
-        if let Some(old) = self.st.lock().unwrap().prefetch.replace(h) {
+        if let Some(old) = self.lock_st().prefetch.replace(h) {
             old.abort();
         }
     }
@@ -698,25 +802,24 @@ impl Jukebox {
     async fn do_prefetch(self: &Arc<Self>) {
         tokio::time::sleep(Duration::from_millis(200)).await; // даємо поточному треку спокійно стартувати
         let (mut targets, gen) = {
-            let st = self.st.lock().unwrap();
+            let st = self.lock_st();
             (st.queue.iter().take(PREFETCH_AHEAD).cloned().collect::<Vec<_>>(), st.fallback_gen)
         };
         if targets.len() < PREFETCH_AHEAD {
-            if let Some(nxt) = self.next_fallback().await {
-                let mut st = self.st.lock().unwrap();
-                if gen == st.fallback_gen {
-                    st.fallback.insert(0, nxt.clone()); // повертаємо: заграє наступним
+            // лише заглядаємо: голова списку лишається на місці, тож `run` не побачить порожній список (B-10)
+            if let Some(nxt) = self.fallback_candidate(false).await {
+                if gen == self.lock_st().fallback_gen {
                     targets.push(nxt);
                 }
             }
         }
         {
-            let mut st = self.st.lock().unwrap();
+            let mut st = self.lock_st();
             let now = now_secs();
             st.streams.retain(|_, (_, at)| now - *at <= STREAM_TTL);
         }
         for t in targets {
-            let have = self.st.lock().unwrap().streams.contains_key(&t.video_id);
+            let have = self.lock_st().streams.contains_key(&t.video_id);
             if !have {
                 self.stream_task(&t).await;
             }
@@ -782,7 +885,7 @@ impl Jukebox {
         }
         self.active.send_replace(false);
         {
-            let mut st = self.st.lock().unwrap();
+            let mut st = self.lock_st();
             if let Some((_, cur)) = st.now.take() {
                 if cur.source == "request" && !st.queue.contains(&cur) {
                     st.queue.insert(0, cur); // дограємо наступного разу
@@ -796,7 +899,7 @@ impl Jukebox {
 
     // ── стан для віджета ──
     pub fn state(&self) -> Value {
-        let st = self.st.lock().unwrap();
+        let st = self.lock_st();
         let now = st.now.as_ref().map(|(_, t)| {
             let mut v = t.to_json();
             v["elapsed"] = json!((self.player.position() * 100.0).round() / 100.0);
@@ -840,7 +943,13 @@ impl Jukebox {
     }
 
     // ── фоновий плейлист ──
+    /// Наступний трек фону з видаленням із списку (для `run`).
     async fn next_fallback(&self) -> Option<Track> {
+        self.fallback_candidate(true).await
+    }
+
+    /// Наступний придатний трек фонового плейлиста. `consume = false` — лише заглянути: трек лишається в списку.
+    async fn fallback_candidate(&self, consume: bool) -> Option<Track> {
         let (pl, shuffle) = {
             let c = self.cfg.read().unwrap();
             (c.str("google", "fallback_playlist").trim().to_string(), c.raw["google"]["fallback_shuffle"].as_bool().unwrap_or(true))
@@ -849,34 +958,52 @@ impl Jukebox {
             return None;
         }
         let need_load = {
-            let mut st = self.st.lock().unwrap();
-            let need = st.fallback.is_empty() && now_secs() - st.fallback_loaded_at > 300.0;
+            let mut st = self.lock_st();
+            let need = st.fallback.is_empty() && now_secs() - st.fallback_loaded_at > FALLBACK_RELOAD_SECS;
             if need {
-                st.fallback_loaded_at = now_secs();
+                st.fallback_loaded_at = now_secs(); // щоб паралельні виклики не вантажили список удруге
             }
             need.then_some(st.fallback_gen)
         };
         if let Some(gen) = need_load {
             let list = self.music.playlist(&pl, shuffle).await;
-            let mut st = self.st.lock().unwrap();
+            let mut st = self.lock_st();
             if st.fallback_gen == gen {
+                if list.is_empty() {
+                    // порожній результат (мережа, yt-dlp) — не «завантажено»: повторимо за FALLBACK_RETRY_SECS, а не за 5 хвилин
+                    st.fallback_loaded_at = now_secs() - (FALLBACK_RELOAD_SECS - FALLBACK_RETRY_SECS);
+                }
                 st.fallback = list;
             }
         }
         loop {
             let t = {
-                let mut st = self.st.lock().unwrap();
-                if st.fallback.is_empty() {
-                    return None;
+                let mut st = self.lock_st();
+                if consume {
+                    if st.fallback.is_empty() {
+                        return None;
+                    }
+                    st.fallback.remove(0)
+                } else {
+                    st.fallback.first()?.clone()
                 }
-                st.fallback.remove(0)
+            };
+            let drop_it = |me: &Self| {
+                if !consume {
+                    let mut st = me.lock_st();
+                    if let Some(i) = st.fallback.iter().position(|x| x.video_id == t.video_id) {
+                        st.fallback.remove(i);
+                    }
+                }
             };
             if self.is_banned(&t) {
+                drop_it(self);
                 continue;
             }
             if let Some(reason) = self.filter_reason(&t).await {
                 tracing::info!("Фоновий плейлист: пропущено {} ({reason})", t.label());
                 self.ban_track(&t, &reason);
+                drop_it(self);
                 continue;
             }
             return Some(t);
@@ -898,15 +1025,14 @@ impl Jukebox {
                 let _ = active_rx.wait_for(|a| *a).await;
                 continue;
             }
-            self.st.lock().unwrap().skip_target = None;
+            self.lock_st().skip_target = None;
             let next = {
-                let mut st = self.st.lock().unwrap();
+                let mut st = self.lock_st();
                 if st.queue.is_empty() {
                     None
                 } else {
-                    let t = st.queue.remove(0);
-                    self.save_locked(&st);
-                    Some(t)
+                    // файл не пишемо: `play_one` збереже чергу разом із поточним треком (M-38)
+                    Some(st.queue.remove(0))
                 }
             };
             let track = match next {
@@ -916,16 +1042,18 @@ impl Jukebox {
                     wake_rx.borrow_and_update();
                     match self.next_fallback().await {
                         None => {
-                            self.st.lock().unwrap().now = None;
+                            self.lock_st().now = None;
                             self.changed();
                             tokio::select! {
                                 _ = wake_rx.changed() => {}
+                                // фоновий плейлист не завантажився — пробуємо ще, не чекаючи замовлення (B-10)
+                                _ = tokio::time::sleep(Duration::from_secs(FALLBACK_RETRY_SECS as u64)) => {}
                                 _ = active_rx.wait_for(|a| !*a) => {}
                             }
                             continue;
                         }
                         Some(t) => {
-                            let mut st = self.st.lock().unwrap();
+                            let mut st = self.lock_st();
                             if !st.queue.is_empty() {
                                 st.fallback.insert(0, t); // поки вантажився плейлист, хтось замовив трек
                                 continue;
@@ -940,29 +1068,44 @@ impl Jukebox {
     }
 
     fn is_skipped(&self, id: u64) -> bool {
-        self.st.lock().unwrap().skip_target == Some(id)
+        self.lock_st().skip_target == Some(id)
+    }
+
+    /// Чи цей відтворюваний трек уже не актуальний: пропущено, музику вимкнено або `deactivate()`
+    /// (можливо, з наступним `activate()`) забрав його з `now`, поки ми чекали (M-20).
+    fn stale(&self, id: u64) -> bool {
+        let st = self.lock_st();
+        st.skip_target == Some(id) || st.now.as_ref().map(|(i, _)| *i) != Some(id) || !self.is_active()
+    }
+
+    /// Прибирає `now`, якщо там іще наш трек, і зберігає чергу (щоб завершений трек не відновився з queue.json).
+    fn clear_now(&self, id: u64) {
+        let snap = {
+            let mut st = self.lock_st();
+            if st.now.as_ref().map(|(i, _)| *i) == Some(id) {
+                st.now = None;
+            }
+            self.snapshot(&mut st)
+        };
+        self.flush(snap);
     }
 
     async fn play_one(self: &Arc<Self>, track: Track) {
-        let id = {
-            let mut st = self.st.lock().unwrap();
+        let (id, snap) = {
+            let mut st = self.lock_st();
             st.play_seq += 1;
             let id = st.play_seq;
             st.now = Some((id, track.clone()));
             st.loading = true;
-            id
+            // тепер поточний трек у queue.json (див. snapshot): якщо бота вб'ють посеред треку, замовлення не зникне (M-38)
+            (id, self.snapshot(&mut st))
         };
+        self.flush(snap);
         self.changed();
         let res = self.resolve(&track).await;
-        self.st.lock().unwrap().loading = false;
-        let clear_now = |me: &Self| {
-            let mut st = me.st.lock().unwrap();
-            if st.now.as_ref().map(|(i, _)| *i) == Some(id) {
-                st.now = None;
-            }
-        };
-        if !self.is_active() || self.is_skipped(id) {
-            clear_now(self);
+        self.lock_st().loading = false;
+        if self.stale(id) {
+            self.clear_now(id);
             self.changed();
             return;
         }
@@ -971,7 +1114,7 @@ impl Jukebox {
             if track.source == "request" {
                 self.say(format!("@{} не вдалося відтворити {} (недоступний у регіоні чи видалений) — пропускаю 😔", track.requested_by, track.label())).await;
             }
-            clear_now(self);
+            self.clear_now(id);
             self.changed();
             tokio::time::sleep(Duration::from_secs(1)).await;
             return;
@@ -979,7 +1122,7 @@ impl Jukebox {
         let mut track = track;
         if track.duration == 0 && dur > 0 {
             track.duration = dur;
-            if let Some((i, t)) = self.st.lock().unwrap().now.as_mut() {
+            if let Some((i, t)) = self.lock_st().now.as_mut() {
                 if *i == id {
                     t.duration = dur;
                 }
@@ -996,10 +1139,18 @@ impl Jukebox {
         self.prefetch();
         let mut start = 0.0;
         let mut outcome = Outcome::Ended;
+        // позиція (секунди від початку треку), на якій обірвалось останнє відтворення, — для запасного посилання (M-18)
+        let mut last_pos = 0.0;
         for attempt in 0..=RESUME_ATTEMPTS {
+            // announce, prefetch і resolve могли тривати: «скіп» чи вимкнення за цей час не має губитись (B-09)
+            if self.stale(id) {
+                outcome = Outcome::Stopped;
+                break;
+            }
             outcome = self.player.play(&url, &headers, start).await;
             let played = self.player.last_played();
-            if outcome == Outcome::Stopped || self.is_skipped(id) || !self.is_active() {
+            last_pos = played;
+            if outcome == Outcome::Stopped || self.stale(id) {
                 break;
             }
             // YouTube інколи обриває потік посеред треку: mpv завершується, ніби трек скінчився.
@@ -1020,7 +1171,7 @@ impl Jukebox {
                 if err.is_empty() { "—" } else { &err }
             );
             let Some((u, h, _)) = self.music.resolve_stream(&track).await else { break };
-            if self.is_skipped(id) || !self.is_active() {
+            if self.stale(id) {
                 break;
             }
             url = u;
@@ -1028,21 +1179,27 @@ impl Jukebox {
             start = (played - 2.0).max(0.0);
         }
         // посилання не відтворилось зовсім — пробуємо запасне (без входу Google, інший клієнт YouTube)
-        if outcome == Outcome::Error && !self.is_skipped(id) && self.is_active() {
+        if outcome == Outcome::Error && !self.stale(id) {
             let err = self.player.last_error();
             tracing::warn!("{}: mpv не відтворив ({}) — пробую запасне посилання", track.label(), if err.is_empty() { "без пояснень" } else { &err });
             self.music.stream_failed();
             // уже підготовлені звичайні посилання теж, найімовірніше, не грають
-            self.st.lock().unwrap().streams.clear();
+            self.lock_st().streams.clear();
             if let Some((u, h, _)) = self.music.resolve_stream_alt(&track).await {
-                if !self.is_skipped(id) && self.is_active() {
-                    outcome = self.player.play(&u, &h, 0.0).await;
+                if !self.stale(id) {
+                    // не програємо вдруге вже зіграну частину
+                    let from = if last_pos >= 3.0 { (last_pos - 2.0).max(0.0) } else { 0.0 };
+                    outcome = self.player.play(&u, &h, from).await;
                     if outcome == Outcome::Error {
                         let err = self.player.last_error();
                         tracing::error!("{} не відтворився і з запасного посилання: {}", track.label(), if err.is_empty() { "mpv без пояснень" } else { &err });
                     }
                 }
             }
+        }
+        // збій потоку в самому кінці треку (код виходу mpv ≠ 0) — це майже кінець, а не помилка відтворення
+        if outcome == Outcome::Error && track.duration > 0 && last_pos >= track.duration as f64 - 15.0 {
+            outcome = Outcome::Ended;
         }
         if outcome == Outcome::Error && track.source == "request" {
             let text = crate::messages::render(&self.cfg.read().unwrap(), "failed", &[("нік", track.requested_by.clone()), ("трек", track.label())]);
@@ -1055,7 +1212,7 @@ impl Jukebox {
             }
         }
         {
-            let mut st = self.st.lock().unwrap();
+            let mut st = self.lock_st();
             if outcome != Outcome::Stopped || st.skip_target == Some(id) {
                 st.history.push_back(track.clone());
                 while st.history.len() > 20 {
@@ -1063,7 +1220,7 @@ impl Jukebox {
                 }
             }
         }
-        clear_now(self);
+        self.clear_now(id);
         self.changed();
     }
 }
@@ -1291,5 +1448,102 @@ mod tests {
         wait_now(&jb, "r").await;
         jb.deactivate().await;
         assert_eq!(jb.queue()[0].video_id, "r"); // недограний трек повернувся в чергу
+    }
+    #[tokio::test]
+    async fn find_number_outside_queue_is_not_text() {
+        let (jb, _d) = setup(Arc::new(FakePlayer::new(100.0)), src(0));
+        jb.add(t("a", "Maroon 5", ""), "u", "u", false);
+        jb.add(t("b", "Друга", ""), "u", "u", false);
+        assert!(jb.find("5").is_none());
+        assert!(jb.find("0").is_none());
+        assert!(jb.find("99999999999999999999999").is_none());
+        assert_eq!(jb.find("2").unwrap().1.video_id, "b");
+        assert_eq!(jb.find("maroon").unwrap().1.video_id, "a");
+    }
+
+    #[tokio::test]
+    async fn zero_duration_and_unlimited_queue() {
+        let (jb, _d) = setup(Arc::new(FakePlayer::new(100.0)), src(0));
+        let mut live = t("l", "Live", "");
+        live.duration = 0;
+        assert!(jb.check(&live, false, None).is_some()); // max_duration за замовчуванням > 0
+        assert!(jb.check(&live, true, None).is_none()); // привілейованим можна
+        jb.cfg.write().unwrap().set("rules", "max_queue", json!(0));
+        assert_eq!(jb.check_user("viewer", false, None), None);
+    }
+
+    #[tokio::test]
+    async fn remove_and_move_are_bounds_safe() {
+        let (jb, _d) = setup(Arc::new(FakePlayer::new(100.0)), src(0));
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            jb.add(t(id, id, ""), &format!("u{i}"), "u", false);
+        }
+        assert!(jb.remove_at(-1).is_none());
+        assert!(jb.remove_at(3).is_none());
+        assert!(jb.remove_at(i64::MAX).is_none());
+        jb.move_to(0, 7);
+        jb.move_to(-4, 1);
+        jb.move_up(0);
+        jb.move_up(i64::MIN);
+        assert_eq!(jb.queue().iter().map(|t| t.video_id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        jb.move_to(2, 0);
+        assert_eq!(jb.queue()[0].video_id, "c");
+        assert!(jb.remove_at_checked(0, "a").is_none()); // індекс зсунувся — чужий трек не чіпаємо
+        assert_eq!(jb.remove_at_checked(0, "c").unwrap().video_id, "c");
+        assert_eq!(jb.remove_by_id("b").unwrap().video_id, "b");
+        assert_eq!(jb.remove_at(0).unwrap().video_id, "a");
+        assert!(jb.remove_at(0).is_none());
+        // після всього Mutex не отруєний, Jukebox працює
+        assert_eq!(jb.queue_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn remove_last_by_keeps_cooldown() {
+        let (jb, _d) = setup(Arc::new(FakePlayer::new(100.0)), src(0));
+        let lim = Limits { max_per_user: 0, cooldown: 60, max_duration: 0, bypass_queue: false };
+        jb.add(t("a", "A", ""), "u1", "u1", false);
+        assert_eq!(jb.remove_last_by("u1").unwrap().video_id, "a");
+        assert!(jb.remove_last_by("u1").is_none());
+        assert!(jb.check_user("u1", false, Some(&lim)).unwrap().contains("зачекай"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_queue_file_is_quarantined() {
+        let player = Arc::new(FakePlayer::new(100.0));
+        let (jb, dir) = setup(player.clone(), src(0));
+        std::fs::write(dir.path().join("queue.json"), "[{broken").unwrap();
+        let jb2 = Jukebox::new(jb.cfg.clone(), src(0), player, dir.path().to_path_buf());
+        assert_eq!(jb2.queue_len(), 0);
+        assert_eq!(std::fs::read_to_string(dir.path().join("queue.json.bad")).unwrap(), "[{broken");
+        jb2.add(t("a", "A", ""), "u", "u", false); // перезапис проходить атомарно, без залишків tmp
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[tokio::test]
+    async fn current_track_is_saved_while_playing() {
+        let player = Arc::new(FakePlayer::new(100.0));
+        let (jb, dir) = setup(player, src(0));
+        jb.add(t("a", "A", ""), "u", "u", false);
+        jb.activate();
+        tokio::spawn(jb.clone().run());
+        wait_now(&jb, "a").await;
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("queue.json")).unwrap()).unwrap();
+        assert_eq!(saved[0]["video_id"], "a"); // замовлений трек не зникне, якщо бота вб'ють посеред нього
+    }
+
+    #[tokio::test]
+    async fn deactivate_activate_during_resolve_does_not_play_invisibly() {
+        let player = Arc::new(FakePlayer::new(100.0));
+        let (jb, _d) = setup(player.clone(), src(300));
+        jb.add(t("a", "A", ""), "u", "u", false);
+        jb.activate();
+        tokio::spawn(jb.clone().run());
+        tokio::time::sleep(Duration::from_millis(100)).await; // трек у resolve
+        jb.deactivate().await;
+        jb.activate();
+        wait_now(&jb, "a").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(player.plays.load(Ordering::SeqCst), 1, "трек не має грати двічі чи «невидимо»");
+        assert_eq!(jb.now().unwrap().1.video_id, "a");
     }
 }
