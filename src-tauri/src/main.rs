@@ -398,7 +398,22 @@ const BRIDGE: &str = r#"(() => {
   const h = location.hostname;
   if (!["localhost", "127.0.0.1", "tauri.localhost"].includes(h) && location.protocol !== "tauri:") return;
   window.pipabobikWindow = (cmd) => { location.href = "https://pipabobik-window.invalid/" + cmd; };
+  // бокові кнопки миші «назад/вперед», Alt+←/→ і клавіші браузера не мають виводити зі сторінки застосунку
+  const side = (e) => { if (e.button === 3 || e.button === 4) { e.preventDefault(); e.stopImmediatePropagation(); } };
+  for (const t of ["mousedown", "mouseup", "auxclick", "pointerdown", "pointerup"]) addEventListener(t, side, true);
+  addEventListener("keydown", (e) => {
+    const k = e.key;
+    if ((e.altKey && (k === "ArrowLeft" || k === "ArrowRight")) || k === "BrowserBack" || k === "BrowserForward") e.preventDefault();
+  }, true);
 })();"#;
+
+/// Застосунок уже відкрито (вікно перейшло з заставки на сторінку бота). Після цього
+/// повернення «назад» на заставку блокуємо: інакше бокова кнопка миші «ховала» інтерфейс.
+static APP_SHOWN: AtomicBool = AtomicBool::new(false);
+
+fn is_splash(url: &Url) -> bool {
+    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
+}
 
 fn bridge_cmd(url: &Url) -> Option<String> {
     (url.host_str() == Some("pipabobik-window.invalid")).then(|| url.path().trim_start_matches('/').to_string())
@@ -481,6 +496,9 @@ fn navigation(app: tauri::AppHandle, label: &'static str) -> impl Fn(&Url) -> bo
             let a = app.clone();
             // окремий потік: команда виконується вже після того, як перехід скасовано
             std::thread::spawn(move || window_cmd(&a, label, &cmd));
+            return false;
+        }
+        if label == "main" && APP_SHOWN.load(Ordering::SeqCst) && is_splash(url) {
             return false;
         }
         if is_local(url) && !url.path().starts_with("/auth") {
@@ -884,6 +902,7 @@ fn panel_worker(app: tauri::AppHandle, win: WebviewWindow, port: u16) {
         std::thread::sleep(Duration::from_millis(200));
     }
     if let Ok(url) = Url::parse(&format!("http://localhost:{port}/app?key={}", read_key())) {
+        APP_SHOWN.store(true, Ordering::SeqCst);
         let _ = win.navigate(url);
     }
 
