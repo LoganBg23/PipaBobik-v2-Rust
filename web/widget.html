@@ -91,8 +91,53 @@
   .card.hint .progress { visibility: hidden; }
   .card.hint .cover .note { opacity: 1; }
 
+  /* ── варіації (вибір у застосунку: «OBS і віджет» → «Вигляд віджета»); усі вміщаються в 520 × 160 ── */
+  .kicker { display: none; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--accent); }
+  .kicker svg { width: 13px; height: 13px; fill: currentColor; }
+
+  /* Смужка: тонка, внизу джерела */
+  .s-strip { top: 94px; }
+  .s-strip .card { height: 52px; padding: 8px 14px 8px 8px; grid-template-columns: 36px 1fr; gap: 12px; border-radius: 14px; }
+  .s-strip .cover { width: 36px; height: 36px; border-radius: 8px; box-shadow: none; }
+  .s-strip .cover .note svg { width: 18px; height: 18px; }
+  .s-strip .meta { display: flex; align-items: center; gap: 10px; }
+  .s-strip .titleWrap { flex: 0 1 auto; max-width: 52%; min-width: 0; }
+  .s-strip .title { font-size: 15px; }
+  .s-strip .sub { flex: 1 1 auto; min-width: 0; font-size: 13px; }
+  .s-strip .artist { min-width: 48px; }
+  .s-strip .by { margin-left: auto; max-width: 130px; }
+  .s-strip .progress { position: absolute; left: 0; right: 0; bottom: 0; margin: 0; display: block; }
+  .s-strip .progress .time { display: none; }
+  .s-strip .bar { height: 3px; border-radius: 0; }
+  .s-strip .fill { border-radius: 0; }
+
+  /* Платівка: обертається, поки грає; обкладинка — наліпка посередині */
+  .s-vinyl .card { height: 124px; padding: 0; grid-template-columns: 116px 1fr; gap: 14px; border: 0; box-shadow: none; overflow: visible; }
+  .s-vinyl .tint { display: none; }
+  .s-vinyl .cover { width: 116px; height: 116px; border-radius: 50%; background: repeating-radial-gradient(circle, #121212 0 2px, #1d1d1d 2px 4px);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, calc(.4 * var(--bg))), 0 0 0 2px rgba(255, 255, 255, .06); animation: spin 9s linear infinite; }
+  .s-vinyl .card.paused .cover { animation-play-state: paused; }
+  .s-vinyl .cover .img, .s-vinyl .cover .note { inset: 31%; border-radius: 50%; }
+  .s-vinyl .cover::after { content: ""; position: absolute; left: 50%; top: 50%; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; background: #121212; z-index: 2; }
+  .s-vinyl .cover .note svg { width: 18px; height: 18px; }
+  .s-vinyl .meta { padding: 14px 18px; border-radius: 18px; background: var(--plate, rgba(20, 8, 18, .75)); border: 1px solid rgba(255, 255, 255, calc(.09 * var(--bg))); }
+  .s-vinyl .card.see .meta { border-color: transparent; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Мінімал: лише текст, без фону */
+  .s-minimal .card { height: auto; padding: 8px 6px; grid-template-columns: 1fr; border: 0; box-shadow: none; }
+  .s-minimal .tint, .s-minimal .cover { display: none; }
+  .s-minimal .kicker { display: flex; }
+  .s-minimal .title { font-size: 24px; }
+  .s-minimal .sub { font-size: 15px; }
+  .s-minimal .title, .s-minimal .artist, .s-minimal .kicker { text-shadow: 0 1px 3px rgba(0, 0, 0, .75), 0 0 8px rgba(0, 0, 0, .45); }
+  .s-minimal .progress { grid-template-columns: 1fr; width: 240px; }
+  .s-minimal .progress .time { display: none; }
+  .s-minimal .bar { height: 3px; background: rgba(255, 255, 255, .3); box-shadow: 0 1px 3px rgba(0, 0, 0, .5); }
+
   @media (prefers-reduced-motion: reduce) {
     .stage, .tint, .cover .img, .fill { transition: none !important; }
+    .s-vinyl .cover { animation: none; }
     .title.scroll { animation: none; }
   }
 </style>
@@ -108,6 +153,7 @@
       <div class="note"><svg viewBox="0 0 24 24"><path d="M9 18.5a3 3 0 11-2-2.83V5l12-2v12.5a3 3 0 11-2-2.83V7.1L9 8.4z"/></svg></div>
     </div>
     <div class="meta">
+      <div class="kicker"><svg viewBox="0 0 24 24"><path d="M9 18.5a3 3 0 11-2-2.83V5l12-2v12.5a3 3 0 11-2-2.83V7.1L9 8.4z"/></svg>Зараз грає</div>
       <div class="titleWrap fits" id="titleWrap"><span class="title" id="title"></span></div>
       <div class="sub">
         <span class="artist" id="artist"></span>
@@ -170,13 +216,18 @@
   }
   const hsla = (h, s, l, a = 1) => `hsla(${h.toFixed(0)}, ${(s * 100).toFixed(0)}%, ${(l * 100).toFixed(0)}%, ${a})`;
   let tintOn = $("tintA");
-  // «Рожевий віджет» у застосунку: колір завжди фірмовий, не з обкладинки
-  let forcePink = qs.get("pink") === "1", coverColor = PINK, painted = null;
+  // «Свій колір» у застосунку: колір завжди один (вибраний), не з обкладинки. null — «під пісню»
+  let fixed = null, fixedKey = "", coverColor = PINK, painted = null;
+  function hex2hsl(hex) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+    if (!m) return null;
+    return rgb2hsl(...[0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16)));
+  }
   // щільність фону з застосунку: 100 — суцільний один колір без прозорості, 0 — без фону, 80 — стандартний вигляд
   let opacity = 80;
   function paint(c, force) {
     coverColor = c;
-    if (forcePink) c = PINK;
+    if (fixed) c = fixed;
     if (painted === c && !force) return;
     painted = c;
     const { h } = c;
@@ -188,6 +239,8 @@
       // темний напівпрозорий фон того ж відтінку + м'яке сяйво від обкладинки
       : `radial-gradient(190px 150px at 56px 50%, ${hsla(h, Math.min(s, 0.9), 0.45, Math.min(1, 0.62 * k))}, transparent 72%),
          linear-gradient(100deg, ${hsla(h, Math.min(s, 0.75), 0.22, Math.min(1, 0.82 * k))}, ${hsla(h, Math.min(s, 0.6), 0.14, Math.min(1, 0.78 * k))})`;
+    // підкладка під текст у «Платівці»
+    card.style.setProperty("--plate", opacity >= 100 ? hsla(h, Math.min(s, 0.75), 0.2, 1) : hsla(h, Math.min(s, 0.75), 0.16, Math.min(1, 0.8 * k)));
     const next = tintOn === $("tintA") ? $("tintB") : $("tintA");
     next.style.background = bg;
     next.classList.add("on");
@@ -209,6 +262,19 @@
     paint(coverColor, true);
   }
   setOpacity(qs.get("opacity"));
+
+  // варіація віджета
+  const STYLES = ["card", "strip", "vinyl", "minimal"];
+  let styleNow = "";
+  function setStyle(st) {
+    st = STYLES.includes(st) ? st : "card";
+    if (st === styleNow) return;
+    if (styleNow) stage.classList.remove("s-" + styleNow);
+    styleNow = st;
+    if (st !== "card") stage.classList.add("s-" + st);
+    requestAnimationFrame(fitTitle);
+  }
+  setStyle(qs.get("style"));
 
   // ── обкладинка ──
   // Обкладинки йдуть через бота (/cover): так з них можна взяти колір.
@@ -339,9 +405,16 @@
 
   function apply(s) {
     state = s; receivedAt = performance.now();
-    setOpacity(qs.has("opacity") ? qs.get("opacity") : s.widget && s.widget.opacity);
-    const pink = qs.get("pink") === "1" || !!(s.widget && s.widget.pink);
-    if (pink !== forcePink) { forcePink = pink; paint(coverColor); }  // плавно перефарбовується
+    const w = s.widget || {};
+    setOpacity(qs.has("opacity") ? qs.get("opacity") : w.opacity);
+    setStyle(qs.get("style") || w.style);
+    // колір: «під пісню» або свій; старе «pink=1» — це свій рожевий
+    let mode = qs.get("mode") || w.color_mode || (w.pink ? "custom" : "auto");
+    let col = qs.get("color") || w.color || "#ff3d9a";
+    if (qs.get("pink") === "1") { mode = "custom"; col = "#ff3d9a"; }
+    const f = mode === "custom" ? hex2hsl(col) : null;
+    const key = f ? col.toLowerCase() : "";
+    if (key !== fixedKey) { fixedKey = key; fixed = f; paint(coverColor, true); }  // плавно перефарбовується
     render(); tick();
   }
 

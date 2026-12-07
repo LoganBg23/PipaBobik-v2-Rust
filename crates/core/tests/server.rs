@@ -236,6 +236,30 @@ async fn startup_volume_and_widget_transparency_are_settings() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn widget_style_and_color_are_settings() {
+    let t = T::new(CONFIGURED).await;
+    let (_, st) = t.get("/api/state").await;
+    assert_eq!(st["widget"]["style"], "card");
+    assert_eq!(st["widget"]["color_mode"], "auto");
+    // старий «Рожевий віджет» — це свій рожевий
+    t.post("/api/settings", json!({"widget": {"pink": true}})).await;
+    let (_, st) = t.get("/api/state").await;
+    assert_eq!(st["widget"]["color_mode"], "custom");
+    assert_eq!(st["widget"]["color"], "#ff3d9a");
+    // явний режим важливіший за старий перемикач; невідоме — до стандартного
+    t.post("/api/settings", json!({"widget": {"style": "vinyl", "color_mode": "auto", "color": "#36D39A"}})).await;
+    let (_, st) = t.get("/api/state").await;
+    assert_eq!(st["widget"]["style"], "vinyl");
+    assert_eq!(st["widget"]["color_mode"], "auto");
+    assert_eq!(st["widget"]["color"], "#36d39a");
+    t.post("/api/settings", json!({"widget": {"style": "????", "color_mode": "custom", "color": "red"}})).await;
+    let (_, st) = t.get("/api/state").await;
+    assert_eq!(st["widget"]["style"], "card");
+    assert_eq!(st["widget"]["color"], "#ff3d9a");
+    t.post("/api/settings", json!({"widget": {"pink": false, "style": "card", "color_mode": "", "color": "#ff3d9a"}})).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rollback_pin_and_unknown_version() {
     let t = T::new(CONFIGURED).await;
     let (s, v) = t.post("/api/update", json!({"action": "versions"})).await;

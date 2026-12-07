@@ -44,7 +44,7 @@ pub fn defaults() -> Value {
         "chat": {"announce_tracks": false, "greet_on_stream_start": true},
         "server": {"port": 17777},
         "help": {"text": DEFAULT_HELP, "hidden": []},
-        "widget": {"pink": false, "opacity": 80},
+        "widget": {"pink": false, "opacity": 80, "style": "card", "color_mode": "", "color": "#ff3d9a"},
         "viewers": {"enabled": true},
         "update": {"auto_check": true}
     })

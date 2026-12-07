@@ -103,10 +103,10 @@
   .themes button { display: grid; gap: 8px; justify-items: start; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--pearl); font: inherit; font-size: 13px; cursor: pointer; text-align: left; }
   .themes button:hover { border-color: var(--edge); }
   .themes button[aria-pressed="true"] { border: 2px solid var(--hot); padding: 9px; }
-  .themes button:focus-visible, #themeCustom:focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
+  .themes button:focus-visible, #themeCustom:focus-visible, #wColor:focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
   .themes .dots { display: flex; gap: 4px; }
   .themes .dots i { width: 16px; height: 16px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .15); }
-  #themeCustom { width: 48px; height: 32px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: none; cursor: pointer; flex: none; }
+  #themeCustom, #wColor { width: 48px; height: 32px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: none; cursor: pointer; flex: none; }
 
   /* ── повідомлення під шапкою ── */
   .banner { display: flex; align-items: center; gap: 12px; margin: 4px 16px 4px; padding: 10px 12px; border-radius: 8px; flex: none;
@@ -639,9 +639,9 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 3a9 9 0 100 18c1.2 0 1.8-.9 1.4-1.9-.5-1.2.3-2.1 1.5-2.1H17a4 4 0 004-4c0-5.5-4-10-9-10z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="14.5" cy="7" r="1"/></svg>
           <span><span class="lb">Вигляд</span><small id="hintLook">колір застосунку</small></span>
           <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2l4 4-4 4"/></svg></button>
-        <button class="set ico" data-go="pg-obs" data-k="obs віджет рожевий адреса звук прозорість">
+        <button class="set ico" data-go="pg-obs" data-k="obs віджет рожевий колір вигляд смужка платівка мінімал адреса звук прозорість">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 5h18v12H3zM8 21h8M12 17v4"/></svg>
-          <span><span class="lb">OBS і віджет</span><small>адреса віджета, рожевий віджет, прозорість</small></span>
+          <span><span class="lb">OBS і віджет</span><small>вигляд і колір віджета, прозорість, адреса</small></span>
           <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2l4 4-4 4"/></svg></button>
         <button class="set ico" data-go="pg-update" data-k="оновлення версія github">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M20 12a8 8 0 11-2.3-5.7M20 4v5h-5"/></svg>
@@ -857,8 +857,12 @@
       <div class="gtitle">Віджет «зараз грає»</div>
       <div class="card">
         <div class="set col"><div class="wprev" id="wprev"><iframe id="wframe" title="Приклад віджета" tabindex="-1"></iframe></div></div>
-        <div class="set"><label for="widget_pink"><span class="lb">Рожевий віджет</span><small>завжди фірмовий рожевий, а не колір обкладинки</small></label>
-          <span class="switch"><input type="checkbox" id="widget_pink" data-key="widget.pink"><span></span></span></div>
+        <div class="set"><label for="wStyle"><span class="lb">Вигляд віджета</span><small>усі варіанти вміщаються в те саме джерело 520 × 160</small></label>
+          <select id="wStyle" data-key="widget.style" style="width:auto"><option value="card">Картка</option><option value="strip">Смужка</option><option value="vinyl">Платівка</option><option value="minimal">Мінімал</option></select></div>
+        <div class="set"><label for="wMode"><span class="lb">Колір віджета</span><small id="wModeHint">під обкладинку кожного треку</small></label>
+          <select id="wMode" data-key="widget.color_mode" style="width:auto"><option value="auto">Під пісню</option><option value="custom">Свій колір</option></select></div>
+        <div class="set" id="wColorRow" hidden><label for="wColor"><span class="lb">Свій колір</span><small>однаковий для всіх треків</small></label>
+          <input type="color" id="wColor" data-key="widget.color" value="#ff3d9a"></div>
         <div class="set col"><label for="wTransp"><span class="lb">Прозорість віджета</span><small>100% — суцільний один колір, менше — прозоріше, 0% — без фону. Стандартно 80%</small></label>
           <div class="inline" style="align-items:center;gap:10px">
             <input type="range" min="0" max="100" step="5" id="wTransp" data-key="widget.opacity" style="flex:1">
@@ -1701,8 +1705,18 @@
       else if (Array.isArray(v)) el.value = v.join(", ");
       else el.value = el.dataset.scale ? Math.round(v / +el.dataset.scale) : (v ?? "");
     });
+    // старий «Рожевий віджет» без явного режиму — це свій рожевий колір
+    if (!$("wMode").value) $("wMode").value = (s.widget || {}).pink ? "custom" : "auto";
+    if (!/^#[0-9a-f]{6}$/i.test($("wColor").value)) $("wColor").value = "#ff3d9a";
+    if (!$("wStyle").value) $("wStyle").value = "card";
+    widgetColorRow();
     rangeLabels();
     if (screen === "pg-obs") widgetPreview(true);
+  }
+  function widgetColorRow() {
+    const own = $("wMode").value === "custom";
+    $("wColorRow").hidden = !own;
+    $("wModeHint").textContent = own ? "один колір для всіх треків" : "під обкладинку кожного треку";
   }
   function rangeLabels() {
     $("startVolV").textContent = $("startVol").value;
@@ -1728,7 +1742,8 @@
       if (el.type === "number") v = Math.max(0, +v || 0) * (+el.dataset.scale || 1);
       if (el.type === "range") v = +el.value;
       queueSave(sec, k, v);
-      if (el.id === "widget_pink" || el.id === "wTransp") widgetPreview(true);
+      if (el.id === "wMode") { queueSave("widget", "pink", false); widgetColorRow(); }  // старий перемикач більше не діє
+      if (["wStyle", "wMode", "wColor", "wTransp"].includes(el.id)) widgetPreview(true);
     });
   });
 
@@ -1807,7 +1822,8 @@
   let wSrc = "";
   function widgetPreview(on) {
     const f = $("wframe");
-    const src = on ? `/widget?demo=1${$("widget_pink").checked ? "&pink=1" : ""}&opacity=${$("wTransp").value}` : "";
+    const q = new URLSearchParams({ demo: "1", opacity: $("wTransp").value, style: $("wStyle").value || "card", mode: $("wMode").value || "auto", color: $("wColor").value });
+    const src = on ? `/widget?${q}` : "";
     if (src === wSrc) return;
     wSrc = src;
     if (!src) { f.removeAttribute("src"); return; }

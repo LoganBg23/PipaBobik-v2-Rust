@@ -659,7 +659,7 @@ const SETTINGS: &[(&str, &[(&str, Ty)])] = &[
     ("player", &[("normalize", Ty::Bool), ("volume", Ty::Int)]),
     ("google", &[("fallback_playlist", Ty::Str), ("fallback_shuffle", Ty::Bool)]),
     ("twitch", &[("helpers", Ty::List)]),
-    ("widget", &[("pink", Ty::Bool), ("opacity", Ty::Int)]),
+    ("widget", &[("pink", Ty::Bool), ("opacity", Ty::Int), ("style", Ty::Str), ("color_mode", Ty::Str), ("color", Ty::Str)]),
     ("viewers", &[("enabled", Ty::Bool)]),
 ];
 

@@ -53,6 +53,28 @@ fn web_url(url: &str) -> Option<String> {
 }
 
 /// Відкриває посилання в браузері за замовчуванням (лише http/https).
+/// Налаштування віджета для сторінки: варіація, колір («під пісню» чи свій), прозорість.
+/// Старе «Рожевий віджет» без явного режиму кольору означає свій рожевий.
+pub fn widget_settings(cfg: &crate::config::Config) -> Value {
+    let w = &cfg.raw["widget"];
+    let style = w["style"].as_str().filter(|s| ["card", "strip", "vinyl", "minimal"].contains(s)).unwrap_or("card");
+    let pink = cfg.bool("widget", "pink");
+    let mode = match w["color_mode"].as_str().unwrap_or("") {
+        m @ ("auto" | "custom") => m,
+        _ if pink => "custom",
+        _ => "auto",
+    };
+    let valid = |c: &str| c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|ch| ch.is_ascii_hexdigit());
+    let color = w["color"].as_str().filter(|c| valid(c)).unwrap_or("#ff3d9a").to_lowercase();
+    json!({
+        "pink": pink,
+        "opacity": w["opacity"].as_i64().unwrap_or(80).clamp(0, 100),
+        "style": style,
+        "color_mode": mode,
+        "color": color,
+    })
+}
+
 pub fn open_url(url: &str) {
     let Some(url) = web_url(url) else {
         tracing::warn!("Не відкриваю посилання з недозволеною схемою: {}", url.chars().take(40).collect::<String>());
@@ -303,7 +325,7 @@ impl Bot {
         {
             let cfg = self.cfg.read().unwrap();
             // віджет: завжди рожевий; фон у відсотках: 100 — суцільний один колір, 0 — без фону, 80 — стандартно
-            st["widget"] = json!({"pink": cfg.bool("widget", "pink"), "opacity": cfg.raw["widget"]["opacity"].as_i64().unwrap_or(80).clamp(0, 100)});
+            st["widget"] = widget_settings(&cfg);
         }
         st
     }
