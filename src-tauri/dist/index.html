@@ -15,6 +15,16 @@
   main { flex: 1; display: grid; place-items: center; text-align: center; }
   b { display: block; font-size: 20px; color: #ffb3d6; margin-bottom: 6px; }
   small { color: #c592b2; font-weight: 400; }
+  /* екран ліцензії: пояснення, ключ розблокування, відкат */
+  .lic { max-width: 340px; display: grid; gap: 12px; text-align: center; }
+  .lic p { margin: 0; white-space: pre-wrap; }
+  .lic input { font: inherit; font-weight: 400; padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(255,179,214,.35); background: rgba(255,255,255,.06); color: #fdeaf4; }
+  .lic input:focus-visible, .lic button:focus-visible { outline: 2px solid #ff3d9a; outline-offset: 2px; }
+  .lic button { font: inherit; padding: 9px 14px; border-radius: 10px; border: 0; cursor: pointer; background: #ff3d9a; color: #1c0716; }
+  .lic button.ghost { background: none; color: #ffb3d6; border: 1px solid rgba(255,179,214,.35); }
+  .lic button:disabled { opacity: .5; cursor: default; }
+  .lic .note { min-height: 1.5em; color: #c592b2; font-weight: 400; }
+  .lic .note.bad { color: #ff8fab; }
 </style>
 <body>
 <div class="bar" id="bar" hidden>
@@ -32,6 +42,47 @@
     document.getElementById("mn").onclick = () => w("minimize");
     document.getElementById("cl").onclick = () => w("close");
   }
+  // екран ліцензії (його викликає програма, коли ліцензії немає або копію заблоковано)
+  let licShown = "";
+  window.pipaLicense = (d) => {
+    if (licShown === d.text) return; // повторні виклики не стирають уже введене
+    licShown = d.text;
+    const box = document.querySelector("main > div");
+    box.className = "lic";
+    box.innerHTML = "";
+    const el = (tag, props) => Object.assign(document.createElement(tag), props);
+    box.append(el("b", { textContent: "pipabobik" }), el("p", { textContent: d.text }));
+    const send = (cmd) => window.pipabobikWindow && window.pipabobikWindow(cmd);
+    if (d.blocked) {
+      const inp = el("input", { type: "password", placeholder: "Секретний ключ розблокування", autocomplete: "off" });
+      inp.setAttribute("aria-label", "Секретний ключ розблокування");
+      const go = el("button", { textContent: "Розблокувати" });
+      const submit = () => {
+        const v = inp.value.trim();
+        if (!v) { inp.focus(); return; }
+        const hex = Array.from(new TextEncoder().encode(v), (b) => b.toString(16).padStart(2, "0")).join("");
+        go.disabled = true;
+        window.pipaLicenseNote("Перевіряю…", true);
+        send("unblock/" + hex);
+      };
+      go.onclick = submit;
+      inp.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+      box.append(inp, go);
+    }
+    if (d.rollback) {
+      const back = el("button", { className: "ghost", textContent: "Відкотити на " + d.rollback + " (без ліцензії)" });
+      back.onclick = () => { back.disabled = true; window.pipaLicenseNote("Готую відкат…", true); send("rollback"); };
+      box.append(back);
+    }
+    box.append(el("span", { className: "note", id: "licNote" }));
+  };
+  window.pipaLicenseNote = (text, ok) => {
+    const n = document.getElementById("licNote");
+    if (!n) return;
+    n.textContent = text;
+    n.classList.toggle("bad", !ok);
+    if (!ok) document.querySelectorAll(".lic button").forEach((b) => (b.disabled = false));
+  };
 </script>
 </body>
 </html>
