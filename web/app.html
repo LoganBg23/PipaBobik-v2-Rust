@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>pipabobik</title>
+<script src="/theme.js"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="/favicon.ico">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -23,13 +24,21 @@
     --ok: #8ff0c8;
     --warn: #ffcf70;
     --bad: #ff8fa8;
-    --acc: #ffb3d6;       /* колір з обкладинки (ставить скрипт) */
+    --acc: var(--blush);  /* колір з обкладинки (ставить скрипт) */
+    /* похідні від основних — теми задають лише основні змінні вище */
+    --menu: color-mix(in srgb, var(--surface) 65%, var(--raised));
+    --deep: color-mix(in srgb, var(--night) 45%, var(--surface));
+    --ink: color-mix(in srgb, var(--night) 60%, #000);
+    --edge: color-mix(in srgb, var(--muted) 55%, var(--line));
+    --ph: color-mix(in srgb, var(--muted) 75%, var(--line));
+    --hot2: color-mix(in srgb, var(--accent) 60%, var(--hot));
+    --tint: color-mix(in srgb, var(--blush) 70%, var(--muted));
     --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html { color-scheme: dark; height: 100%;
-    background: radial-gradient(420px 220px at 15% -40px, rgba(255, 61, 154, .22), transparent 70%), linear-gradient(180deg, #2a0c22 0, var(--night) 140px) var(--night); }
+    background: radial-gradient(420px 220px at 15% -40px, color-mix(in srgb, var(--hot) 22%, transparent), transparent 70%), linear-gradient(180deg, var(--surface) 0, var(--night) 140px) var(--night); }
   body { height: 100%; font: 400 14px/1.43 var(--font); color: var(--pearl); overflow: hidden; }
   button, input, select, textarea { font: inherit; color: inherit; }
   button { cursor: pointer; border: 0; background: none; }
@@ -44,7 +53,7 @@
   /* ── рамка вікна ── */
   .app { height: 100%; display: flex; flex-direction: column; max-width: 600px; margin: 0 auto; }
   .titlebar { height: 32px; flex: none; display: flex; align-items: center; gap: 10px; padding-left: 12px; font-size: 12px; color: var(--soft);
-    background: rgba(255, 214, 234, .06); backdrop-filter: blur(24px); border-bottom: 1px solid rgba(255, 255, 255, .05); user-select: none; }
+    background: color-mix(in srgb, var(--blush) 6%, transparent); backdrop-filter: blur(24px); border-bottom: 1px solid rgba(255, 255, 255, .05); user-select: none; }
   .titlebar .tt { flex: 1; }
   .titlebar .cap { width: 46px; height: 32px; display: grid; place-items: center; color: var(--pearl); }
   .titlebar .cap:hover { background: rgba(255, 255, 255, .08); }
@@ -54,8 +63,8 @@
   body.winapp .app { max-width: none; }
   /* Windows 11: під смугою — системний Mica; сама сторінка нижче лишається щільною */
   html.mica { background: transparent; }
-  html.mica .titlebar { background: rgba(28, 7, 22, .42); backdrop-filter: none; }
-  html.mica .screens { background: radial-gradient(420px 220px at 15% -40px, rgba(255, 61, 154, .2), transparent 70%), linear-gradient(180deg, #2a0c22 0, var(--night) 140px) var(--night); }
+  html.mica .titlebar { background: color-mix(in srgb, var(--night) 42%, transparent); backdrop-filter: none; }
+  html.mica .screens { background: radial-gradient(420px 220px at 15% -40px, color-mix(in srgb, var(--hot) 20%, transparent), transparent 70%), linear-gradient(180deg, var(--surface) 0, var(--night) 140px) var(--night); }
 
   .screens { flex: 1; min-height: 0; position: relative; }
   .screen { position: absolute; inset: 0; display: flex; flex-direction: column; }
@@ -71,9 +80,9 @@
   .logo b { color: var(--hot); font-weight: 700; }
   .status { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; margin-left: 6px; border-radius: 999px;
     background: var(--raised); color: var(--soft); font-size: 12px; font-weight: 600; white-space: nowrap; }
-  .status i { width: 7px; height: 7px; border-radius: 50%; background: #8a5f7d; }
+  .status i { width: 7px; height: 7px; border-radius: 50%; background: var(--edge); }
   .status:hover { background: var(--line); }
-  .status.live { background: rgba(255, 61, 154, .16); color: var(--blush); }
+  .status.live { background: color-mix(in srgb, var(--hot) 16%, transparent); color: var(--blush); }
   .status.live i { background: var(--hot); animation: pulse 1.6s ease-in-out infinite; }
   .status.test { background: rgba(255, 207, 112, .14); color: var(--warn); }
   .status.test i { background: var(--warn); }
@@ -82,16 +91,26 @@
   .ib { position: relative; width: 40px; height: 40px; border-radius: 8px; display: grid; place-items: center; color: var(--pearl); flex: none; }
   .ib:hover { background: rgba(255, 255, 255, .08); }
   .ib:active { background: rgba(255, 255, 255, .05); }
-  .ib[aria-pressed="true"] { color: var(--hot); background: rgba(255, 61, 154, .14); }
+  .ib[aria-pressed="true"] { color: var(--hot); background: color-mix(in srgb, var(--hot) 14%, transparent); }
   .ib[aria-pressed="true"] svg { fill: currentColor; fill-opacity: .25; }
   .ib.heart[aria-pressed] { background: none; }
   .ib svg { width: 18px; height: 18px; }
   .ib:disabled { opacity: .4; cursor: default; background: none; }
   .dot { position: absolute; top: 7px; right: 7px; width: 8px; height: 8px; border-radius: 50%; background: var(--hot); box-shadow: 0 0 0 2px var(--night); }
 
+  /* ── вигляд: вибір теми ── */
+  .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; width: 100%; }
+  .themes button { display: grid; gap: 8px; justify-items: start; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--pearl); font: inherit; font-size: 13px; cursor: pointer; text-align: left; }
+  .themes button:hover { border-color: var(--edge); }
+  .themes button[aria-pressed="true"] { border: 2px solid var(--hot); padding: 9px; }
+  .themes button:focus-visible, #themeCustom:focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
+  .themes .dots { display: flex; gap: 4px; }
+  .themes .dots i { width: 16px; height: 16px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .15); }
+  #themeCustom { width: 48px; height: 32px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: none; cursor: pointer; flex: none; }
+
   /* ── повідомлення під шапкою ── */
   .banner { display: flex; align-items: center; gap: 12px; margin: 4px 16px 4px; padding: 10px 12px; border-radius: 8px; flex: none;
-    background: #3a1428; border: 1px solid #6a2a4c; }
+    background: color-mix(in srgb, var(--hot) 12%, var(--surface)); border: 1px solid color-mix(in srgb, var(--hot) 35%, var(--surface)); }
   .banner.warn { background: #3a2a14; border-color: #6b5222; }
   .banner .bt { flex: 1; min-width: 0; font-size: 13px; }
   .banner .bt b { display: block; font-weight: 600; }
@@ -106,7 +125,7 @@
   a.btn { text-decoration: none; }
   .btn:hover { background: var(--line); }
   .btn.pri { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.pri:hover { background: #e52a8a; }
+  .btn.pri:hover { background: var(--hot2); }
   .btn.danger { color: #ffc2cf; }
   .btn.danger:hover { background: #5c1027; }
   .btn.pri.danger { background: #c4314b; border-color: #c4314b; color: #fff; }
@@ -121,7 +140,7 @@
   .tint.on { opacity: 1; }
   .deck { position: relative; height: 150px; }
   .sleeve { position: absolute; left: 0; top: 0; width: 150px; height: 150px; border-radius: 10px; z-index: 2;
-    background: linear-gradient(135deg, var(--hot), #c58bff) center / cover no-repeat;
+    background: linear-gradient(135deg, var(--hot), var(--blush)) center / cover no-repeat;
     box-shadow: 0 14px 30px -14px rgba(0, 0, 0, .7), 0 0 0 1px rgba(255, 255, 255, .08); }
   .vinyl { position: absolute; left: 92px; top: 6px; width: 138px; height: 138px; border-radius: 50%; z-index: 1; transition: left .7s cubic-bezier(.65, 0, .35, 1); }
   .deck.swap .vinyl { left: 8px; }
@@ -129,10 +148,10 @@
   .deck.nocover .vinyl { left: 6px; }
   .grooves { position: absolute; inset: 0; border-radius: 50%; background: repeating-radial-gradient(circle, #160a13 0 1.3px, #2b1226 1.7px 2.8px);
     animation: spin 2.6s linear infinite; will-change: transform; }
-  .label { position: absolute; inset: 31%; border-radius: 50%; background: var(--hot) center / cover; box-shadow: 0 0 0 2px #12030d; }
+  .label { position: absolute; inset: 31%; border-radius: 50%; background: var(--hot) center / cover; box-shadow: 0 0 0 2px var(--ink); }
   .label::after { content: ""; position: absolute; inset: 44%; border-radius: 50%; background: var(--surface); }
   .sheen { position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
-    background: conic-gradient(from 30deg, transparent 0 10%, rgba(255, 255, 255, .14) 14%, transparent 20% 52%, rgba(255, 179, 214, .18) 58%, transparent 64%); }
+    background: conic-gradient(from 30deg, transparent 0 10%, rgba(255, 255, 255, .14) 14%, transparent 20% 52%, color-mix(in srgb, var(--blush) 18%, transparent) 58%, transparent 64%); }
   .player:not(.playing) .grooves { animation-play-state: paused; }
   @keyframes spin { to { transform: rotate(360deg); } }
   /* вікно згорнуте — нескінченні анімації стоять і не вантажать процесор */
@@ -181,7 +200,7 @@
   .vol b { width: 22px; font-size: 12px; font-weight: 400; color: var(--soft); font-variant-numeric: tabular-nums; }
 
   /* меню «ще» */
-  .menu { position: fixed; z-index: 40; min-width: 240px; padding: 4px; border-radius: 8px; background: #2f1027; border: 1px solid var(--line); box-shadow: 0 12px 32px rgba(0, 0, 0, .5); }
+  .menu { position: fixed; z-index: 40; min-width: 240px; padding: 4px; border-radius: 8px; background: var(--menu); border: 1px solid var(--line); box-shadow: 0 12px 32px rgba(0, 0, 0, .5); }
   .menu button, .menu a { display: flex; align-items: center; gap: 10px; width: 100%; height: 36px; padding: 0 12px; border-radius: 4px; text-align: left; text-decoration: none; color: var(--pearl); font-size: 13px; white-space: nowrap; }
   .menu button:hover, .menu a:hover, .menu button:focus-visible, .menu a:focus-visible { background: var(--raised); outline: none; }
   .menu .bad { color: #ffc2cf; }
@@ -190,10 +209,10 @@
 
   /* пошук */
   .find { padding: 12px 16px 0; flex: none; }
-  .field-in { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 10px 0 12px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); border-bottom: 2px solid #8a4d78; }
-  .field-in:focus-within { border-bottom-color: var(--hot); background: #240b1d; }
+  .field-in { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 10px 0 12px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); border-bottom: 2px solid var(--edge); }
+  .field-in:focus-within { border-bottom-color: var(--hot); background: var(--deep); }
   .field-in input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; }
-  .field-in input::placeholder { color: #a17393; }
+  .field-in input::placeholder { color: var(--ph); }
   .field-in svg { width: 16px; height: 16px; }
   .kbd { font-size: 11px; color: var(--muted); padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; white-space: nowrap; }
 
@@ -214,7 +233,7 @@
   /* рядок треку */
   .row { display: grid; grid-template-columns: 44px 1fr auto; gap: 10px; align-items: center; min-height: 56px; padding: 6px 8px; border-radius: 8px; }
   .row:hover, .row:focus-within { background: var(--raised); }
-  .row .cv { width: 44px; height: 44px; border-radius: 6px; background: #2d0b23 center / cover no-repeat; overflow: hidden; }
+  .row .cv { width: 44px; height: 44px; border-radius: 6px; background: var(--surface) center / cover no-repeat; overflow: hidden; }
   .row .tx { min-width: 0; }
   .row .tt { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .row .aa { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -229,8 +248,8 @@
   .row.q.over-before { box-shadow: inset 0 2px 0 var(--hot); }
   .row.q.over-after { box-shadow: inset 0 -2px 0 var(--hot); }
   /* трек, що грає: першим у черзі, поки не дограє */
-  .row.now { background: rgba(255, 61, 154, .1); box-shadow: inset 3px 0 0 var(--hot); }
-  .row.now:hover, .row.now:focus-within { background: rgba(255, 61, 154, .16); }
+  .row.now { background: color-mix(in srgb, var(--hot) 10%, transparent); box-shadow: inset 3px 0 0 var(--hot); }
+  .row.now:hover, .row.now:focus-within { background: color-mix(in srgb, var(--hot) 16%, transparent); }
   .row.now .tt { color: var(--blush); }
   .playing-tag { display: inline-flex; align-items: center; gap: 6px; color: var(--blush) !important; }
   .eq { display: inline-flex; align-items: flex-end; gap: 2px; height: 12px; }
@@ -260,7 +279,7 @@
   .fb .shuf[aria-pressed="true"] { color: var(--hot); }
   .fb .shuf[aria-pressed="true"] svg { fill: none; }
   .tail { display: grid; grid-template-columns: 40px 1fr; gap: 10px; align-items: center; min-height: 56px; padding: 6px 8px; color: var(--muted); font-size: 13px; }
-  .tail .ph { width: 40px; height: 40px; border-radius: 6px; border: 1px dashed #6f4363; display: grid; place-items: center; }
+  .tail .ph { width: 40px; height: 40px; border-radius: 6px; border: 1px dashed var(--edge); display: grid; place-items: center; }
   .tail .ph svg { width: 16px; height: 16px; }
   .tail select { max-width: 100%; border: 0; background: transparent; color: var(--blush); font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
   .tail select option { background: var(--surface); color: var(--pearl); }
@@ -298,13 +317,13 @@
   .foot p { text-align: center; color: var(--muted); font-size: 12px; }
 
   /* поля */
-  .tin, .set textarea, .set select { width: 100%; min-width: 0; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--line); border-bottom: 2px solid #8a4d78; background: var(--night); outline: 0; }
+  .tin, .set textarea, .set select { width: 100%; min-width: 0; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--line); border-bottom: 2px solid var(--edge); background: var(--night); outline: 0; }
   .tin:focus, .set textarea:focus { border-bottom-color: var(--hot); }
   .set textarea { resize: vertical; font-size: 13px; }
-  .tin::placeholder, .set textarea::placeholder { color: #8d6481; }
+  .tin::placeholder, .set textarea::placeholder { color: var(--ph); }
   .inline { display: flex; gap: 6px; }
   .inline .tin { flex: 1; }
-  .num input { width: 64px; text-align: center; padding: 6px; border-radius: 6px; border: 1px solid var(--line); border-bottom: 2px solid #8a4d78; background: var(--night); font-variant-numeric: tabular-nums; }
+  .num input { width: 64px; text-align: center; padding: 6px; border-radius: 6px; border: 1px solid var(--line); border-bottom: 2px solid var(--edge); background: var(--night); font-variant-numeric: tabular-nums; }
   .num input:disabled { opacity: .6; }
 
   /* перемикач у стилі Windows 11 */
@@ -343,8 +362,8 @@
   .roles { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
   .roles .lbl { font-size: 12px; color: var(--muted); margin-right: 2px; }
   .role { height: 26px; padding: 0 9px; border-radius: 6px; background: var(--night); color: var(--muted); font-size: 12px; font-weight: 600; }
-  .role[aria-pressed="true"] { background: rgba(214, 25, 122, .28); color: var(--blush); box-shadow: inset 0 0 0 1px rgba(255, 61, 154, .6); }
-  .role.implied { background: rgba(214, 25, 122, .14); color: #e7a3c6; box-shadow: inset 0 0 0 1px rgba(255, 61, 154, .22); cursor: default; }
+  .role[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 28%, transparent); color: var(--blush); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hot) 60%, transparent); }
+  .role.implied { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--tint); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--hot) 22%, transparent); cursor: default; }
   .roles .only { font-size: 12px; color: var(--warn); }
   .helpcmds { display: flex; flex-wrap: wrap; gap: 6px; }
   .helpcmds label { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px 0 8px; border-radius: 999px; background: var(--raised); font-size: 13px; cursor: pointer; }
@@ -378,7 +397,7 @@
   .ver .meta2 { display: block; font-size: 12px; font-weight: 400; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .ver .note { display: block; font-size: 12px; font-weight: 400; color: var(--warn); margin-top: 2px; }
   .vb { display: inline-flex; align-items: center; height: 18px; padding: 0 7px; margin-left: 4px; border-radius: 999px; font-size: 11px; font-weight: 600; vertical-align: 1px; background: var(--raised); color: var(--soft); }
-  .vb.now { background: rgba(255, 61, 154, .2); color: var(--blush); }
+  .vb.now { background: color-mix(in srgb, var(--hot) 20%, transparent); color: var(--blush); }
   .vb.ok { background: rgba(143, 240, 200, .14); color: var(--ok); }
   .vb.bad { background: rgba(255, 143, 168, .16); color: var(--bad); }
   .ver .btn { margin-top: 2px; }
@@ -421,20 +440,20 @@
   .wprev iframe { color-scheme: normal; position: absolute; left: 0; top: 0; width: 520px; height: 160px; border: 0; transform-origin: 0 0; pointer-events: none; }
 
   /* вікно підтвердження в стилі діалогів Windows: головна дія ліворуч */
-  .ask { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 20px; background: rgba(10, 2, 8, .6); }
-  .ask .box { width: min(400px, 100%); background: #2f1027; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; box-shadow: 0 18px 50px rgba(0, 0, 0, .55); }
+  .ask { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 20px; background: color-mix(in srgb, var(--ink) 60%, transparent); }
+  .ask .box { width: min(400px, 100%); background: var(--menu); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; box-shadow: 0 18px 50px rgba(0, 0, 0, .55); }
   .ask .body { padding: 20px 24px 22px; }
   .ask h2 { font-family: var(--display); font-size: 18px; font-weight: 600; margin-bottom: 10px; }
   .ask p { color: var(--soft); white-space: pre-line; font-size: 13.5px; }
-  .ask .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 20px 24px; background: #240b1d; border-top: 1px solid var(--line); }
+  .ask .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 20px 24px; background: var(--deep); border-top: 1px solid var(--line); }
   .ask .btns .btn { height: 32px; }
 
   .toast { position: fixed; left: 50%; bottom: 16px; z-index: 50; transform: translate(-50%, 16px); opacity: 0; max-width: calc(100% - 32px);
-    padding: 10px 16px; border-radius: 8px; background: #3b1531; border: 1px solid var(--line); box-shadow: 0 8px 24px rgba(0, 0, 0, .45); font-size: 13px;
+    padding: 10px 16px; border-radius: 8px; background: var(--raised); border: 1px solid var(--line); box-shadow: 0 8px 24px rgba(0, 0, 0, .45); font-size: 13px;
     transition: .2s; pointer-events: none; text-align: center; }
   .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
-  .offline { position: fixed; inset: 0; z-index: 20; display: none; place-items: center; text-align: center; padding: 30px; background: rgba(28, 7, 22, .95); }
+  .offline { position: fixed; inset: 0; z-index: 20; display: none; place-items: center; text-align: center; padding: 30px; background: color-mix(in srgb, var(--night) 95%, transparent); }
   body.winapp .offline { top: 32px; }
   .offline.show { display: grid; }
   .offline h2 { font-family: var(--display); font-size: 20px; font-weight: 600; color: var(--blush); margin-bottom: 8px; }
@@ -466,7 +485,7 @@
 <div class="app">
   <!-- власна смуга вікна: лише в застосунку (у браузері її немає) -->
   <div class="titlebar" id="titlebar" hidden>
-    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="#ff3d9a"/><circle cx="8" cy="8" r="2" fill="#1c0716"/></svg>
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" style="fill:var(--hot)"/><circle cx="8" cy="8" r="2" style="fill:var(--night)"/></svg>
     <span class="tt">pipabobik</span>
     <button class="cap" id="capMin" aria-label="Згорнути" title="Згорнути"><svg viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor"/></svg></button>
     <button class="cap" id="capMax" aria-label="Розгорнути" title="Розгорнути"><svg viewBox="0 0 10 10" id="capMaxIcon"><rect x=".5" y=".5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor"/></svg></button>
@@ -522,7 +541,7 @@
         <button class="play" id="playBtn" aria-label="Пауза" title="Пауза (пробіл)"><svg viewBox="0 0 24 24" id="playIcon"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg></button>
         <button class="skip" data-act="skip" aria-label="Пропустити трек" title="Пропустити трек"><svg viewBox="0 0 24 24"><path d="M5 5l9 7-9 7zM16 5h3v14h-3z"/></svg></button>
         <button class="skip ban" data-act="ban" aria-label="Заборонити трек і пропустити" title="Заборонити трек і пропустити"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="M6 6l12 12"/></svg></button>
-        <label class="vol" title="Гучність"><svg viewBox="0 0 24 24" fill="none" stroke="#e3c9d8" stroke-width="1.6" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4zM16.5 8.5a5 5 0 010 7"/></svg>
+        <label class="vol" title="Гучність"><svg viewBox="0 0 24 24" fill="none" style="stroke:var(--soft)" stroke-width="1.6" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4zM16.5 8.5a5 5 0 010 7"/></svg>
           <span class="sr">Гучність</span><input type="range" min="0" max="100" id="vol"><b id="volv"></b></label>
         <button class="ib" id="moreBtn" aria-label="Ще дії з треком" aria-haspopup="menu" title="Ще: заборонити трек чи виконавця, відкрити в YouTube Music">
           <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg></button>
@@ -537,7 +556,7 @@
 
     <form class="find" id="searchForm" role="search">
       <label class="field-in">
-        <svg viewBox="0 0 24 24" fill="none" stroke="#c592b2" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" style="stroke:var(--muted)" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
         <span class="sr">Додати трек</span>
         <input id="q" type="search" placeholder="Додати трек — назва або посилання YouTube" autocomplete="off" spellcheck="false">
         <span class="kbd" aria-hidden="true">Ctrl+K</span>
@@ -572,7 +591,7 @@
   <section class="screen" id="scr-settings" hidden>
     <div class="bar2"><button class="ib" data-back aria-label="Назад до ефіру" title="Назад (Esc)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M10 3L5 8l5 5"/></svg></button><h1>Налаштування</h1></div>
     <div class="pad" style="flex:none;padding-bottom:4px">
-      <label class="field-in"><svg viewBox="0 0 24 24" fill="none" stroke="#c592b2" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+      <label class="field-in"><svg viewBox="0 0 24 24" fill="none" style="stroke:var(--muted)" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
         <span class="sr">Знайти параметр</span><input id="setFind" type="search" placeholder="Знайти параметр" autocomplete="off"></label>
     </div>
     <div class="scroll"><div class="pad" id="setList">
@@ -615,6 +634,10 @@
         <button class="set ico" data-go="pg-accounts" data-k="акаунти twitch google вхід mpv">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 12a4 4 0 100-8 4 4 0 000 8zM4.5 20c.8-3.6 3.8-5.5 7.5-5.5s6.7 1.9 7.5 5.5"/></svg>
           <span><span class="lb">Акаунти: Twitch і Google</span><small id="hintAcc">вхід бота, YouTube Music, програвач</small></span>
+          <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2l4 4-4 4"/></svg></button>
+        <button class="set ico" data-go="pg-look" data-k="вигляд колір тема оформлення акцент інтерфейс">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 3a9 9 0 100 18c1.2 0 1.8-.9 1.4-1.9-.5-1.2.3-2.1 1.5-2.1H17a4 4 0 004-4c0-5.5-4-10-9-10z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="14.5" cy="7" r="1"/></svg>
+          <span><span class="lb">Вигляд</span><small id="hintLook">колір застосунку</small></span>
           <svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2l4 4-4 4"/></svg></button>
         <button class="set ico" data-go="pg-obs" data-k="obs віджет рожевий адреса звук прозорість">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 5h18v12H3zM8 21h8M12 17v4"/></svg>
@@ -814,6 +837,20 @@
   </section>
 
   <!-- ── OBS і віджет ── -->
+  <!-- ── вигляд: колір застосунку ── -->
+  <section class="screen" id="pg-look" hidden data-parent="scr-settings">
+    <div class="bar2"><button class="ib" data-back aria-label="Назад до налаштувань"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M10 3L5 8l5 5"/></svg></button><h1>Вигляд</h1></div>
+    <div class="scroll"><div class="pad">
+      <div class="gtitle">Колір застосунку</div>
+      <div class="card">
+        <div class="set col"><div class="themes" id="themeList" role="group" aria-label="Тема застосунку"></div></div>
+        <div class="set"><label for="themeCustom"><span class="lb">Свій акцент</span><small>будь-який колір для кнопок, прогресу й перемикачів</small></label>
+          <input type="color" id="themeCustom" value="#ff3d9a" aria-label="Свій колір акценту"></div>
+      </div>
+      <p class="lead" style="padding:8px 4px">Змінюється лише вікно застосунку й міні-плеєр. Віджет в OBS лишається таким, як налаштовано в «OBS і віджет».</p>
+    </div></div>
+  </section>
+
   <section class="screen" id="pg-obs" hidden data-parent="scr-settings">
     <div class="bar2"><button class="ib" data-back aria-label="Назад до налаштувань"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M10 3L5 8l5 5"/></svg></button><h1>OBS і віджет</h1></div>
     <div class="scroll"><div class="pad">
@@ -968,26 +1005,39 @@
     } catch { return null; }
   }
   const hsla = (h, s, l, a = 1) => `hsla(${h.toFixed(0)}, ${(s * 100).toFixed(0)}%, ${(l * 100).toFixed(0)}%, ${a})`;
-  const PINK = { h: 330, s: 0.9, l: 0.6 };
-  let tintOn = null, painted = "";
+  // без обкладинки — відтінок теми (акцент --hot), а не завжди рожевий
+  function themeTint() {
+    const h = getComputedStyle(document.documentElement).getPropertyValue("--hot").trim();
+    const m = /^#([0-9a-f]{6})$/i.exec(h);
+    if (!m) return { h: 330, s: 0.9, l: 0.6 };
+    const [r, g, b] = [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16) / 255);
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+    if (!d) return { h: 0, s: 0, l };
+    const s = d / (1 - Math.abs(2 * l - 1));
+    let hue = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    return { h: (hue * 60 + 360) % 360, s, l };
+  }
+  let tintOn = null, painted = "", lastTint = null;
+  function repaintTheme() { painted = ""; paint(lastTint); }
   function paint(c) {
-    c = c || PINK;
+    lastTint = c || null;
+    c = c || themeTint();
     const s = c.s < 0.08 ? 0 : Math.min(1, c.s);
     const id = `${Math.round(c.h)}/${s.toFixed(2)}`;
     if (id === painted) return;
     painted = id;
     const next = tintOn === $("tintA") ? $("tintB") : $("tintA");
-    next.style.background = `linear-gradient(160deg, ${hsla(c.h, Math.min(s, 0.8), 0.38, 0.42)}, rgba(42, 13, 34, .96) 62%)`;
+    next.style.background = `linear-gradient(160deg, ${hsla(c.h, Math.min(s, 0.8), 0.38, 0.42)}, color-mix(in srgb, var(--surface) 96%, transparent) 62%)`;
     next.classList.add("on");
     if (tintOn) tintOn.classList.remove("on");
     tintOn = next;
     $("player").style.setProperty("--acc", s === 0 ? "#f1e6ec" : hsla(c.h, Math.max(s, 0.6), 0.82));
   }
   function tintFrom(url) {
-    if (!url) return paint(PINK);
+    if (!url) return paint(null);
     const im = new Image();
-    im.onload = () => paint(dominant(im) || PINK);
-    im.onerror = () => paint(PINK);
+    im.onload = () => paint(dominant(im));
+    im.onerror = () => paint(null);
     im.src = /^https?:/.test(url) ? `/cover?u=${encodeURIComponent(url)}` : url;  // через бота — тоді картинку можна прочитати
   }
 
@@ -1002,11 +1052,11 @@
     tintFrom(url);
   }
   // обкладинка, під нею кадр з відео, а якщо жодна не завантажилась — маленька платівка
-  const VINYL = "radial-gradient(circle, #ff3d9a 0 3px, #12030d 3.5px 5px, #2d0b23 5.5px 100%)";
+  const VINYL = "radial-gradient(circle, var(--hot) 0 3px, var(--ink) 3.5px 5px, var(--surface) 5.5px 100%)";
   // у рядках — mqdefault (16:9, без смуг): маленька картинка, і є в кожного відео
   const thumbs = (t) => { const v = ytVid(t.cover) || t.video_id || ""; return [t.cover && !ytVid(t.cover) ? t.cover : "", v && !/^demo/.test(v) ? `https://i.ytimg.com/vi/${v}/mqdefault.jpg` : t.cover].filter(Boolean).map(cssUrl).concat(VINYL).join(", "); };
   let state = null, receivedAt = 0, currentId, volDrag = false;  // currentId спершу undefined — перший стан завжди малює картку
-  paint(PINK);
+  paint(null);
 
   function toast(text) {
     const t = $("toast"); t.textContent = text; t.classList.add("show");
@@ -1081,6 +1131,32 @@
     return true;
   }
   document.querySelectorAll("[data-back]").forEach((b) => b.onclick = back);
+  // ── вигляд: теми з /theme.js ──
+  function renderThemes() {
+    const T = window.PipaTheme;
+    const list = $("themeList");
+    if (!T || !list) return;
+    const cur = T.current();
+    list.innerHTML = "";
+    Object.entries(T.THEMES).forEach(([id, c]) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.setAttribute("aria-pressed", String(cur.id === id));
+      const dots = document.createElement("span");
+      dots.className = "dots";
+      [c.night, c.hot, c.blush].forEach((col) => { const i = document.createElement("i"); i.style.background = col; dots.append(i); });
+      b.append(dots, document.createTextNode(c.name));
+      b.onclick = () => { T.set({ id }); renderThemes(); repaintTheme(); };
+      list.append(b);
+    });
+    const now = T.resolve(cur);
+    $("themeCustom").value = now.hot;
+    $("hintLook").textContent = "колір застосунку: " + now.name;
+  }
+  $("themeCustom").addEventListener("input", (e) => { window.PipaTheme?.set({ id: "custom", accent: e.target.value }); renderThemes(); repaintTheme(); });
+  addEventListener("storage", (e) => { if (e.key === "pipabobik.theme") { renderThemes(); repaintTheme(); } });
+  renderThemes();
+
   document.querySelectorAll("[data-go]").forEach((b) => b.onclick = () => go(b.dataset.go));
   $("setBtn").onclick = () => go("scr-settings");
   // пошук параметра
@@ -1171,7 +1247,7 @@
       $("who").textContent = !n ? "" : n.source === "request" ? `замовив(ла) @${n.requested_by}` : `фоновий плейлист${pls ? ` «${plName(pls.active)}»` : ""}`;
       $("whoRow").style.visibility = n ? "visible" : "hidden";
       setCover(n);
-      if (!n) paint(PINK);
+      if (!n) paint(null);
     };
     if (currentId && id) { $("deck").classList.add("swap"); setTimeout(() => { fill(); $("deck").classList.remove("swap"); }, 650); }
     else fill();

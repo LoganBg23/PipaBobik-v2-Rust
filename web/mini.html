@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>pipabobik</title>
+<script src="/theme.js"></script>
 <link rel="icon" href="/favicon.ico">
 <style>
   /* міні-плеєр: кольори й форми застосунку pipabobik */
@@ -12,7 +13,7 @@
   body { font: 600 13px/1.3 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: var(--pearl); user-select: none; }
   .card {
     height: 100%; display: grid; grid-template-columns: 80px 1fr; gap: 12px; align-items: center; padding: 10px 12px 10px 10px;
-    background: radial-gradient(260px 140px at 100% 0, rgba(255, 61, 154, .22), transparent 70%), var(--surface);
+    background: radial-gradient(260px 140px at 100% 0, color-mix(in srgb, var(--hot) 22%, transparent), transparent 70%), var(--surface);
     border: 1px solid var(--line); cursor: grab;
   }
   .cover {
@@ -20,7 +21,7 @@
     position: relative; overflow: hidden;
   }
   /* немає обкладинки — платівка */
-  .cover.nocover { background: repeating-radial-gradient(circle, #241020 0 2px, #170a14 2px 4px); border-radius: 50%; }
+  .cover.nocover { background: repeating-radial-gradient(circle, color-mix(in srgb, var(--surface) 80%, var(--line)) 0 2px, color-mix(in srgb, var(--night) 70%, #000) 2px 4px); border-radius: 50%; }
   .cover.nocover::after { content: ""; position: absolute; inset: 31px; border-radius: 50%; background: var(--hot); }
   .info { min-width: 0; display: grid; gap: 4px; }
   .title { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -38,7 +39,7 @@
   button:focus-visible { outline: 2px solid var(--blush); outline-offset: 1px; }
   button svg { width: 18px; height: 18px; fill: currentColor; }
   button.main { background: var(--hot); color: #fff; }
-  button.main:hover { background: #ff5aa9; }
+  button.main:hover { background: color-mix(in srgb, var(--hot) 80%, #fff); }
   button.heart.on { color: var(--hot); }
   button.ban svg { fill: none; }
   /* перше натискання лише «зводить курок» — випадково не заборонить */

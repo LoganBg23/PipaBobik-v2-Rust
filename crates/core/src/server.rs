@@ -40,6 +40,7 @@ const FONTS: &[(&str, &[u8])] = &[
 const PANEL_HTML: &str = include_str!("../../../web/panel.html");
 const SETUP_HTML: &str = include_str!("../../../web/setup.html");
 const MINI_HTML: &str = include_str!("../../../web/mini.html");
+const THEME_JS: &str = include_str!("../../../web/theme.js");
 const ICO: &[u8] = include_bytes!("../../../web/static/pipabobik.ico");
 const DEMO_COVER: &[u8] = include_bytes!("../../../web/static/demo-cover.svg");
 
@@ -119,6 +120,7 @@ pub fn router(bot: Arc<Bot>) -> Router {
         .route("/app", get(app_page))
         .route("/setup", get(|| async { page(SETUP_HTML) }))
         .route("/mini", get(|| async { page(MINI_HTML) }))
+        .route("/theme.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], THEME_JS) }))
         .route("/favicon.ico", get(|| async { ([(header::CONTENT_TYPE, "image/x-icon")], ICO) }))
         .route("/static/pipabobik.ico", get(|| async { ([(header::CONTENT_TYPE, "image/x-icon")], ICO) }))
         .route("/static/demo-cover.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], DEMO_COVER) }))
