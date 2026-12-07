@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::updater::Ev;
-use crate::{license, music, player, proc, uninstall};
+use crate::{music, player, proc, uninstall};
 
 /// Скільки чекаємо на один пакет. winget ніколи не повинен висіти довше.
 const WINGET_TIMEOUT: Duration = Duration::from_secs(600);
@@ -105,35 +105,8 @@ $s.IconLocation = "$exe,0"; $s.Description = 'pipabobik — музика з ча
     )
 }
 
-/// Крок «Ліцензія»: стан для вікна, текст і чи ліцензія дійсна.
-/// Канал під час встановлення ще не налаштовано, тож звіряємо лише підпис і термін.
-fn license_step(root: &Path, now: i64) -> (&'static str, String, Result<(), String>) {
-    match license::check_at(root, None, now) {
-        Ok(l) => {
-            let who = if l.channel.is_empty() { String::new() } else { format!(" (канал {})", l.channel) };
-            ("done", format!("дійсна до {}{who}", l.expires_date()), Ok(()))
-        }
-        Err(license::LicenseError::Missing) => (
-            "warn",
-            format!("немає {} — покладіть його поруч із PipaBobik.exe", license::LICENSE_FILE),
-            Err(license::error_message(&license::LicenseError::Missing)),
-        ),
-        Err(e) => {
-            let msg = license::error_message(&e);
-            ("fail", msg.clone(), Err(msg))
-        }
-    }
-}
-
 /// Ставить усе потрібне. true — усе гаразд (необов'язкове, що не вдалося, помилкою не вважається).
 pub async fn run(exe: &Path, root: &Path, emit: impl Fn(Ev)) -> bool {
-    // ліцензію перевіряємо першою, але програми ставимо в будь-якому разі:
-    // людина покладе license.key пізніше, і все вже буде готове
-    emit(Ev::Step("license", "active", "перевіряю license.key…".into()));
-    let (state, text, lic) = license_step(root, chrono::Utc::now().timestamp());
-    let lic_ok = lic.is_ok();
-    emit(Ev::Step("license", state, text));
-
     let mut ok = true;
     for p in PACKAGES {
         if (p.present)() {
@@ -157,16 +130,12 @@ pub async fn run(exe: &Path, root: &Path, emit: impl Fn(Ev)) -> bool {
     let _ = tokio::task::spawn_blocking(uninstall::register_if_needed).await;
     emit(Ev::Step("shortcut", if desktop { "done" } else { "skip" }, if desktop { "ярлики створено".into() } else { "ярлик на столі не вдалося створити — запускайте pipabobik з папки".into() }));
 
-    match (ok, lic) {
-        (true, Ok(())) => emit(Ev::Done("Готово! Зараз відкриється pipabobik — там майстер налаштування.".into())),
-        (true, Err(why)) => emit(Ev::Fail(format!("Програми встановлено, але pipabobik не запуститься без дійсної ліцензії. {why}"))),
-        (false, lic) => {
-            let extra = lic.err().map(|why| format!(" І ще: {why}")).unwrap_or_default();
-            emit(Ev::Fail(format!("Програвач mpv не встановився, без нього музики не буде. Встановіть його й запустіть pipabobik знову.{extra}")))
-        }
+    if ok {
+        emit(Ev::Done("Готово! Зараз відкриється pipabobik — там майстер налаштування.".into()));
+    } else {
+        emit(Ev::Fail("Програвач mpv не встановився, без нього музики не буде. Встановіть його й запустіть pipabobik знову.".into()));
     }
-    // застосунок відкриваємо лише тоді, коли він справді зможе працювати
-    ok && lic_ok
+    ok
 }
 
 #[cfg(test)]
@@ -180,27 +149,6 @@ mod tests {
         assert!(winget_ok(Some(0x8A15_002B_u32 as i32)));
         assert!(!winget_ok(Some(1)));
         assert!(!winget_ok(None));
-    }
-
-    #[test]
-    fn license_step_states() {
-        let dir = tempfile::tempdir().unwrap();
-        let (st, text, r) = license_step(dir.path(), 0);
-        assert_eq!(st, "warn");
-        assert!(text.contains("license.key") && r.is_err());
-
-        std::fs::write(dir.path().join(license::LICENSE_FILE), "не json").unwrap();
-        let (st, _, r) = license_step(dir.path(), 0);
-        assert_eq!(st, "fail");
-        assert!(r.is_err());
-
-        // правильна структура, але підпис не від нашого ключа — підробка
-        let fake = r#"{"channel":"pipa","name":"","issued":0,"expires":4102444800,"sig":"00"}"#;
-        std::fs::write(dir.path().join(license::LICENSE_FILE), fake).unwrap();
-        let (st, text, r) = license_step(dir.path(), 0);
-        assert_eq!(st, "fail");
-        assert!(text.contains("підроблено"), "{text}");
-        assert!(r.is_err());
     }
 
     #[test]

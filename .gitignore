@@ -7,8 +7,3 @@ cookies.txt
 .pipabobik-version
 src-tauri/gen/
 
-
-# ліцензії — ніколи не комітити
-license_private.key
-license.key
-unblock.key

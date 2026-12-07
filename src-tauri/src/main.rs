@@ -20,7 +20,7 @@ use pipabobik_core::app::{open_url, setup_logging, Bot, BotOptions};
 use pipabobik_core::config::{load_config, Config};
 use pipabobik_core::system::ObsWatch;
 use pipabobik_core::uninstall::{self, ask, Answer, Buttons};
-use pipabobik_core::{installer, license, paths, proc, trap, updater};
+use pipabobik_core::{installer, paths, proc, updater};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::window::{Color, Effect, EffectState, EffectsBuilder};
 use tauri::{Manager, PhysicalPosition, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -29,16 +29,9 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
-    // «службовий» прапорець-приманка — спроба обійти ліцензію: копія блокується
-    if let Some(r) = trap::scan_args(&args) {
-        trap::Marks::at(paths::root()).block(r);
-    }
     if has("--version") {
         println!("pipabobik {}", updater::version());
         return;
-    }
-    if has("--check-license") {
-        std::process::exit(check_license_cli());
     }
     if has("--install") {
         std::process::exit(run_install_window());
@@ -57,27 +50,6 @@ fn main() {
         std::process::exit(run_bot(&args));
     }
     run_panel();
-}
-
-/// `--check-license`: перевіряє license.key поруч з exe (код 0 — дійсна, 2 — ні).
-fn check_license_cli() -> i32 {
-    let cfg = load_config(&paths::config_path()).unwrap_or_default();
-    match license::check(license_channel(&cfg).as_deref()) {
-        Ok(l) => {
-            println!("Ліцензія дійсна: канал «{}», до {}.", l.channel, l.expires_date());
-            0
-        }
-        Err(e) => {
-            println!("{}", license::error_message(&e));
-            2
-        }
-    }
-}
-
-/// Канал для перевірки ліцензії: поки майстер його не задав — лише підпис і термін.
-fn license_channel(cfg: &Config) -> Option<String> {
-    let ch = cfg.channel();
-    (!ch.is_empty()).then_some(ch)
 }
 
 fn arg_value(args: &[String], name: &str) -> String {
@@ -318,8 +290,6 @@ fn ensure_config() -> PathBuf {
 fn run_bot(args: &[String]) -> i32 {
     let has = |f: &str| args.iter().any(|a| a == f);
     let _guard = setup_logging(has("-v") || has("--verbose"), cfg!(debug_assertions));
-    // приманка лишається в exe відкритим текстом (рівень trace у лог не пишеться)
-    tracing::trace!(target: "dev", "{}", trap::BAIT_HINT);
     let path = ensure_config();
     let cfg = match load_config(&path) {
         Ok(c) => c,
@@ -328,11 +298,6 @@ fn run_bot(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // без справжньої й чинної ліцензії бот не стартує (код 2 — щоб відрізнити від помилки конфігу)
-    if let Err(e) = license::check(license_channel(&cfg).as_deref()) {
-        tracing::error!("Ліцензія недійсна: {}", license::error_message(&e));
-        return 2;
-    }
     let known = ["--bot", "--obs", "--live", "--paused", "--restart"];
     let opts = BotOptions {
         obs_mode: has("--obs"),
@@ -545,8 +510,6 @@ fn window_cmd(app: &tauri::AppHandle, label: &str, cmd: &str) {
                 tell_pinned(&w);
             }
         }
-        "rollback" if label == "main" => rollback_from_panel(app),
-        c if label == "main" && c.starts_with("unblock/") => unblock_from_panel(app, &c["unblock/".len()..]),
         "mini" => show_mini(app),
         "full" => show_full(app),
         "drag" => {
@@ -740,121 +703,6 @@ fn show_start_error(win: &WebviewWindow, err: &str) {
     show_window_message(win, &format!("Бот не запустився.\n{err}\n\nВиправте config.toml і відкрийте pipabobik знову."));
 }
 
-/// Екран ліцензії замість «Запускаю бота…»: пояснення, кнопка відкату на версію без ліцензії,
-/// а якщо копію заблоковано пасткою — ще й поле для секретного ключа розблокування (тестова збірка).
-fn show_license_screen(win: &WebviewWindow, err: &license::LicenseError) {
-    let blocked = matches!(err, license::LicenseError::Blocked(_));
-    let back = rollback_target().map(|(v, ..)| v);
-    let data = serde_json::json!({
-        "text": license::error_message(err),
-        "blocked": blocked,
-        "rollback": back,
-    });
-    let js = format!("window.pipaLicense && window.pipaLicense({data})");
-    for _ in 0..8 {
-        let _ = win.eval(js.clone());
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
-
-fn license_note(app: &tauri::AppHandle, text: &str, ok: bool) {
-    if let Some(w) = app.get_webview_window("main") {
-        let t = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
-        let _ = w.eval(format!("window.pipaLicenseNote && window.pipaLicenseNote({t}, {ok})"));
-    }
-}
-
-/// Версія без ліцензії, на яку можна відкотитись: найсвіжіша копія на цьому комп'ютері, старша за поточну,
-/// інакше — 2.0.20 з GitHub (остання до ліцензії).
-fn rollback_target() -> Option<(String, String, u64)> {
-    let cur = updater::parse_version(updater::version());
-    if let Some((v, p, size)) = updater::local_backups(paths::root()).into_iter().find(|(v, ..)| updater::parse_version(v) < cur) {
-        return Some((v, p.to_string_lossy().into_owned(), size));
-    }
-    (updater::parse_version(LAST_WITHOUT_LICENSE) < cur).then(|| {
-        (
-            LAST_WITHOUT_LICENSE.to_string(),
-            format!("https://github.com/{}/releases/download/v{LAST_WITHOUT_LICENSE}/{}", updater::REPO, updater::ASSET),
-            0,
-        )
-    })
-}
-
-/// Остання версія тестової збірки без ліцензії — на неї відкочуємось, якщо локальної копії немає.
-const LAST_WITHOUT_LICENSE: &str = "2.0.20";
-
-/// Відкат з екрана ліцензії: закріплюємо версію (щоб вона не оновилась назад сама)
-/// і запускаємо вікно «Оновлення» з копії exe у TEMP, яке дочекається закриття цього вікна.
-fn rollback_from_panel(app: &tauri::AppHandle) {
-    let Some((ver, url, size)) = rollback_target() else {
-        license_note(app, "Немає версії, на яку можна відкотитись.", false);
-        return;
-    };
-    let copy = std::env::current_exe().and_then(|exe| {
-        let dest = std::env::temp_dir().join(format!("pipabobik-update-{}{}", std::process::id(), if cfg!(windows) { ".exe" } else { "" }));
-        std::fs::copy(&exe, &dest).map(|_| dest)
-    });
-    let Ok(copy) = copy else {
-        license_note(app, "Не вдалося почати відкат: не скопіювався файл програми.", false);
-        return;
-    };
-    updater::set_pin(Some(&ver));
-    let args = vec![
-        "--update".to_string(),
-        "--target".into(),
-        paths::root().to_string_lossy().into_owned(),
-        "--tag".into(),
-        format!("v{ver}"),
-        "--message".into(),
-        format!("Відкат на {ver} (без ліцензії)"),
-        "--url".into(),
-        url,
-        "--size".into(),
-        size.to_string(),
-        "--bot-pid".into(),
-        std::process::id().to_string(),
-        "--obs-pid".into(),
-        "0".into(),
-        "--obs-exe".into(),
-        String::new(),
-        "--bot-args".into(),
-        "[]".into(),
-    ];
-    match proc::spawn_detached(&copy, &args, &std::env::temp_dir()) {
-        Ok(_) => {
-            license_note(app, &format!("Відкочую на {ver}…"), true);
-            std::thread::sleep(Duration::from_millis(600));
-            app.exit(0);
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&copy);
-            updater::set_pin(None);
-            license_note(app, &format!("Не вдалося почати відкат: {e}"), false);
-        }
-    }
-}
-
-/// Секретний ключ розблокування з екрана блокування (тестова збірка). Фраза приходить у hex.
-fn unblock_from_panel(app: &tauri::AppHandle, hex_phrase: &str) {
-    let phrase = (0..hex_phrase.len())
-        .step_by(2)
-        .filter_map(|i| hex_phrase.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
-        .collect::<Vec<u8>>();
-    let phrase = String::from_utf8_lossy(&phrase).into_owned();
-    if !trap::try_phrase(&phrase) {
-        license_note(app, "Ключ не підходить.", false);
-        return;
-    }
-    trap::Marks::at(paths::root()).clear();
-    tracing::warn!("Блокування знято секретним ключем власника");
-    license_note(app, "Розблоковано. Перезапускаю pipabobik…", true);
-    std::thread::sleep(Duration::from_millis(800));
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = proc::spawn_detached(&exe, &[], paths::root());
-    }
-    app.exit(0);
-}
-
 /// Показує довільний текст у вікні-заставці замість «Запускаю бота…».
 fn show_window_message(win: &WebviewWindow, text: &str) {
     let js = format!(
@@ -872,16 +720,8 @@ fn panel_worker(app: tauri::AppHandle, win: WebviewWindow, port: u16) {
     let obs = ObsWatch::default();
     if !bot_running(port) {
         // зламаний config.toml: бот не стартує, тож пояснюємо причину замість порожньої сторінки
-        let cfg = match load_config(&paths::config_path()) {
-            Ok(c) => c,
-            Err(e) => {
-                show_start_error(&win, &e.to_string());
-                return;
-            }
-        };
-        // ліцензія: без неї бот не стартує — пояснюємо й даємо відкотитись (а при блоці — ввести ключ)
-        if let Err(e) = license::check(license_channel(&cfg).as_deref()) {
-            show_license_screen(&win, &e);
+        if let Err(e) = load_config(&paths::config_path()) {
+            show_start_error(&win, &e.to_string());
             return;
         }
         // OBS міг якраз запускати бота — даємо йому кілька секунд
