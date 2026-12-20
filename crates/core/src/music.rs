@@ -48,6 +48,8 @@ const COOKIES_FAIL_BACKOFF: Duration = Duration::from_secs(10 * 60);
 const COOKIES_FAIL_BACKOFF_FORCED: Duration = Duration::from_secs(60);
 /// Раз на скільки (щонайбільше) пробуємо оновити yt-dlp, якщо оновлення не вдається.
 const UPDATE_RETRY: Duration = Duration::from_secs(6 * 3600);
+/// Термінове оновлення yt-dlp (коли треки поспіль не грають) — не частіше ніж раз на 30 хвилин.
+const FORCE_UPDATE_RETRY: Duration = Duration::from_secs(30 * 60);
 /// «Пісня» із запасного пошуку (yt-dlp) має бути такої тривалості: так відсіюються мікси, лайви й довгі збірки.
 const FALLBACK_SONG_MIN: u64 = 30;
 const FALLBACK_SONG_MAX: u64 = 20 * 60;
@@ -365,6 +367,8 @@ pub struct MusicSource {
     ensure_lock: tokio::sync::Mutex<()>,
     /// Коли востаннє пробували оновити yt-dlp.
     update_try: Mutex<Option<Instant>>,
+    /// Остання спроба термінового оновлення yt-dlp.
+    force_try: Mutex<Option<Instant>>,
     export_lock: tokio::sync::Mutex<()>,
     slots: Semaphore,
     tmp_seq: AtomicU64,
@@ -527,6 +531,7 @@ impl MusicSource {
             cookies_fail_at: Mutex::new(None),
             ensure_lock: tokio::sync::Mutex::new(()),
             update_try: Mutex::new(None),
+            force_try: Mutex::new(None),
             export_lock: tokio::sync::Mutex::new(()),
             slots: Semaphore::new(2),
             tmp_seq: AtomicU64::new(0),
@@ -796,6 +801,38 @@ impl MusicSource {
             }
             _ => tracing::info!("Не вдалося оновити yt-dlp — спробую пізніше"),
         }
+    }
+
+    /// Треки поспіль не відтворюються: найчастіше YouTube щось змінив, а виправлення вже є в найсвіжішому yt-dlp.
+    /// Оновлюємо одразу до nightly (його радять самі автори yt-dlp для YouTube), не частіше ніж раз на 30 хвилин.
+    pub fn force_update(&self) {
+        {
+            let mut t = self.force_try.lock().unwrap();
+            if t.is_some_and(|t| t.elapsed() < FORCE_UPDATE_RETRY) {
+                return;
+            }
+            *t = Some(Instant::now());
+        }
+        let Some(me) = self.me.get().and_then(|w| w.upgrade()) else { return };
+        tokio::spawn(async move {
+            let Some(exe) = me.ytdlp_path() else { return };
+            if !exe.starts_with(paths::bin_dir()) {
+                tracing::warn!("yt-dlp встановлено не в папку бота ({}) — оновіть його вручну: yt-dlp -U", exe.display());
+                return;
+            }
+            let _slot = me.slots.acquire().await;
+            let mut cmd = hidden(&exe);
+            cmd.args(["--update-to", "nightly", "--no-warnings"]);
+            match run_output(cmd, Duration::from_secs(120)).await {
+                Ok(Some(o)) if o.status.success() => {
+                    let _ = std::fs::write(paths::data_dir().join("yt-dlp-updated"), "");
+                    let out = String::from_utf8_lossy(&o.stdout);
+                    tracing::info!("yt-dlp (термінове оновлення): {}", out.lines().last().unwrap_or("").trim());
+                }
+                Ok(Some(o)) => tracing::warn!("Не вдалося терміново оновити yt-dlp: {}", first_line(&String::from_utf8_lossy(&o.stderr))),
+                _ => tracing::warn!("Не вдалося терміново оновити yt-dlp — спробую пізніше"),
+            }
+        });
     }
 
     /// Раз на кілька годин запускає перевірку оновлення yt-dlp у фоні (щоб бот, який працює тижнями, теж оновлювався).

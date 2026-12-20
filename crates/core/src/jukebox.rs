@@ -25,6 +25,10 @@ pub const STREAM_TTL: f64 = 20.0 * 60.0; // скільки тримати нап
 pub const PREFETCH_AHEAD: usize = 2; // скільки наступних треків готувати заздалегідь
 const FALLBACK_RELOAD_SECS: f64 = 300.0; // як часто можна перезавантажувати фоновий плейлист
 const FALLBACK_RETRY_SECS: f64 = 30.0; // повтор, якщо список не завантажився
+/// Скільки треків поспіль має не відтворитись, щоб вважати це збоєм YouTube / yt-dlp / mpv, а не самих треків.
+pub const FAIL_STREAK: u32 = 3;
+const OUTAGE_PAUSE_MIN: u64 = 30; // перша пауза під час збою, секунди; далі вдвічі довша
+const OUTAGE_PAUSE_MAX: u64 = 300;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Пряме посилання на аудіо, http-заголовки, тривалість.
@@ -39,6 +43,8 @@ pub trait Source: Send + Sync + 'static {
     }
     /// Звичайне посилання не відтворилось — далі якийсь час брати запасні.
     fn stream_failed(&self) {}
+    /// Треки поспіль не грають — негайно оновити yt-dlp (не чекаючи тижневої перевірки).
+    fn force_update(&self) {}
     fn playlist<'a>(&'a self, pl: &'a str, shuffle: bool) -> BoxFut<'a, Vec<Track>>;
     fn rate<'a>(&'a self, video_id: &'a str, like: bool) -> BoxFut<'a, Result<(), MusicError>>;
 }
@@ -66,6 +72,9 @@ impl Source for MusicSource {
     }
     fn stream_failed(&self) {
         MusicSource::stream_failed(self)
+    }
+    fn force_update(&self) {
+        MusicSource::force_update(self)
     }
     fn playlist<'a>(&'a self, pl: &'a str, shuffle: bool) -> BoxFut<'a, Vec<Track>> {
         Box::pin(MusicSource::playlist(self, pl, shuffle))
@@ -169,6 +178,12 @@ struct St {
     stream_tasks: HashMap<String, StreamFut>,
     prefetch: Option<tokio::task::JoinHandle<()>>,
     save_seq: u64, // номер останнього знімка стану для запису на диск
+    // скільки треків поспіль не відтворились; з FAIL_STREAK — це збій, і цикл робить паузи
+    fail_streak: u32,
+    // трек, який під час збою вже раз повернули в чергу: вдруге не повертаємо, щоб він не заблокував усе
+    requeued: Option<String>,
+    // пауза перед наступною спробою (секунди), яку виставляє `note_failure`
+    pause_secs: u64,
 }
 
 /// Знімок стану для запису на диск: робиться під локом, пишеться вже без нього.
@@ -1064,6 +1079,62 @@ impl Jukebox {
                 }
             };
             self.play_one(track).await;
+            let pause = std::mem::take(&mut self.lock_st().pause_secs);
+            if pause > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(pause)) => {}
+                    _ = active_rx.wait_for(|a| !*a) => {}
+                }
+            }
+        }
+    }
+
+    /// Трек не відтворився. Після FAIL_STREAK невдач поспіль це вже не трек, а YouTube / yt-dlp / mpv:
+    /// тоді трек повертається на своє місце (один раз), цикл чекає дедалі довше, а не перебирає
+    /// всю чергу й плейлист. Повертає true, якщо трек повернуто (тоді «пропускаю» в чат не пишемо).
+    async fn note_failure(&self, track: &Track) -> bool {
+        let (first, requeued, pause) = {
+            let mut st = self.lock_st();
+            st.fail_streak += 1;
+            if st.fail_streak < FAIL_STREAK {
+                return false;
+            }
+            let again = st.requeued.as_deref() == Some(track.video_id.as_str());
+            if !again {
+                st.requeued = Some(track.video_id.clone());
+                if track.source == "fallback" {
+                    st.fallback.insert(0, track.clone());
+                } else {
+                    st.queue.insert(0, track.clone());
+                }
+            }
+            let n = st.fail_streak - FAIL_STREAK;
+            st.pause_secs = (OUTAGE_PAUSE_MIN << n.min(4)).min(OUTAGE_PAUSE_MAX);
+            (n == 0, !again, st.pause_secs)
+        };
+        if first {
+            tracing::error!(
+                "{FAIL_STREAK} треки поспіль не відтворились — схоже, збій YouTube або yt-dlp, а не самих треків. \
+                 Оновлюю yt-dlp і пробую знову через {pause} с; черга й плейлист не пропускаються"
+            );
+            self.music.force_update();
+            self.say("Музика тимчасово не грає: YouTube не віддає звук. Черга не зникне — пробую знову 🔧".to_string()).await;
+        } else {
+            tracing::warn!("Відтворення досі не працює ({}) — наступна спроба через {pause} с", track.label());
+        }
+        requeued
+    }
+
+    /// Трек справді заграв: збій (якщо був) минув.
+    async fn note_success(&self) {
+        let was = {
+            let mut st = self.lock_st();
+            st.requeued = None;
+            std::mem::take(&mut st.fail_streak) >= FAIL_STREAK
+        };
+        if was {
+            tracing::info!("Відтворення відновилось");
+            self.say("Музика знову грає 🎶".to_string()).await;
         }
     }
 
@@ -1111,7 +1182,8 @@ impl Jukebox {
         }
         let Some((mut url, mut headers, dur)) = res else {
             tracing::warn!("Не вдалося отримати аудіо для {}", track.label());
-            if track.source == "request" {
+            let requeued = self.note_failure(&track).await;
+            if track.source == "request" && !requeued {
                 self.say(format!("@{} не вдалося відтворити {} (недоступний у регіоні чи видалений) — пропускаю 😔", track.requested_by, track.label())).await;
             }
             self.clear_now(id);
@@ -1190,6 +1262,7 @@ impl Jukebox {
                     // не програємо вдруге вже зіграну частину
                     let from = if last_pos >= 3.0 { (last_pos - 2.0).max(0.0) } else { 0.0 };
                     outcome = self.player.play(&u, &h, from).await;
+                    last_pos = self.player.last_played();
                     if outcome == Outcome::Error {
                         let err = self.player.last_error();
                         tracing::error!("{} не відтворився і з запасного посилання: {}", track.label(), if err.is_empty() { "mpv без пояснень" } else { &err });
@@ -1201,11 +1274,19 @@ impl Jukebox {
         if outcome == Outcome::Error && track.duration > 0 && last_pos >= track.duration as f64 - 15.0 {
             outcome = Outcome::Ended;
         }
-        if outcome == Outcome::Error && track.source == "request" {
+        let mut requeued = false;
+        // «закінчився» за перші секунди довгого треку — теж не відтворився (mpv вийшов без звуку)
+        let silent = outcome == Outcome::Ended && track.duration > 30 && last_pos < 3.0;
+        if outcome == Outcome::Error || silent {
+            requeued = self.note_failure(&track).await;
+        } else if last_pos >= 3.0 {
+            self.note_success().await;
+        }
+        if outcome == Outcome::Error && track.source == "request" && !requeued {
             let text = crate::messages::render(&self.cfg.read().unwrap(), "failed", &[("нік", track.requested_by.clone()), ("трек", track.label())]);
             self.say(text).await;
         }
-        if outcome == Outcome::Ended && !self.is_skipped(id) {
+        if outcome == Outcome::Ended && !self.is_skipped(id) && !requeued {
             let f = self.on_played.lock().unwrap().clone();
             if let Some(f) = f {
                 f(track.clone());
@@ -1213,7 +1294,7 @@ impl Jukebox {
         }
         {
             let mut st = self.lock_st();
-            if outcome != Outcome::Stopped || st.skip_target == Some(id) {
+            if (outcome != Outcome::Stopped || st.skip_target == Some(id)) && !requeued {
                 st.history.push_back(track.clone());
                 while st.history.len() > 20 {
                     st.history.pop_front();
@@ -1234,12 +1315,16 @@ mod tests {
         resolved: Mutex<Vec<String>>,
         delay: Duration,
         fallback: Vec<Track>,
+        fail: std::sync::atomic::AtomicBool,
     }
     impl Source for FakeSource {
         fn resolve_stream<'a>(&'a self, t: &'a Track) -> BoxFut<'a, Option<Stream>> {
             Box::pin(async move {
                 self.resolved.lock().unwrap().push(t.video_id.clone());
                 tokio::time::sleep(self.delay).await;
+                if self.fail.load(Ordering::SeqCst) {
+                    return None;
+                }
                 Some((format!("http://{}", t.video_id), HashMap::new(), 0))
             })
         }
@@ -1323,7 +1408,7 @@ mod tests {
     }
 
     fn src(delay_ms: u64) -> Arc<FakeSource> {
-        Arc::new(FakeSource { resolved: Mutex::new(vec![]), delay: Duration::from_millis(delay_ms), fallback: vec![] })
+        Arc::new(FakeSource { resolved: Mutex::new(vec![]), delay: Duration::from_millis(delay_ms), fallback: vec![], fail: Default::default() })
     }
 
     async fn wait_now(jb: &Jukebox, id: &str) {
@@ -1435,10 +1520,43 @@ mod tests {
         assert_eq!(played[1].1, 48.0);
     }
 
+
+    /// YouTube / yt-dlp зламались: жоден трек не грає. Бот не має перебирати всю чергу й плейлист без кінця,
+    /// а після кількох невдач поспіль — стати на паузу, повернути трек на місце й пробувати знову.
+    #[tokio::test(start_paused = true)]
+    async fn total_failure_pauses_instead_of_burning_queue() {
+        let player = Arc::new(FakePlayer::new(100.0));
+        let source = src(0);
+        source.fail.store(true, Ordering::SeqCst);
+        let (jb, _d) = setup(player, source.clone());
+        let said = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let s = said.clone();
+            *jb.say.lock().unwrap() = Some(Arc::new(move |t: String| -> BoxFut<'static, ()> {
+                s.lock().unwrap().push(t);
+                Box::pin(async {})
+            }));
+        }
+        for id in ["a", "b", "c", "d", "e"] {
+            jb.add(t(id, id, ""), "u", "u", false);
+        }
+        jb.activate();
+        tokio::spawn(jb.clone().run());
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let q: Vec<String> = jb.queue().iter().map(|t| t.video_id.clone()).collect();
+        assert_eq!(q, ["c", "d", "e"], "після 3 невдач поспіль черга не має прогорати далі");
+        let n = said.lock().unwrap().len();
+        assert!(n <= 3, "у чат не має сипатись повідомлення на кожен трек: {:?}", said.lock().unwrap());
+        // YouTube ожив — після паузи «c» грає
+        source.fail.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(jb.now().map(|(_, t)| t.video_id), Some("c".to_string()));
+    }
+
     #[tokio::test]
     async fn request_interrupts_fallback() {
         let player = Arc::new(FakePlayer::new(100.0));
-        let source = Arc::new(FakeSource { resolved: Mutex::new(vec![]), delay: Duration::ZERO, fallback: vec![{ let mut x = t("f", "F", ""); x.source = "fallback".into(); x }] });
+        let source = Arc::new(FakeSource { resolved: Mutex::new(vec![]), delay: Duration::ZERO, fallback: vec![{ let mut x = t("f", "F", ""); x.source = "fallback".into(); x }], fail: Default::default() });
         let (jb, _d) = setup(player, source);
         jb.cfg.write().unwrap().set("google", "fallback_playlist", json!("LM"));
         jb.activate();
