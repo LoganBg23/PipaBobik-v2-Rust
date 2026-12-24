@@ -132,6 +132,36 @@ pub fn artist_key(name: &str) -> String {
     format!("artist:{}", crate::rufilter::norm(name).trim_end_matches(" - topic"))
 }
 
+/// Усі імена, під якими виконавець треку може бути в бан-листі.
+fn artist_candidates(t: &Track) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |a: &str| {
+        let a = a.trim();
+        if !a.is_empty() && !out.iter().any(|x| x == a) {
+            out.push(a.to_string());
+        }
+    };
+    push(&t.artist);
+    crate::rufilter::split_artists(&t.artist).iter().for_each(|a| push(a));
+    // канал «AdeleVEVO», «Adele Official», «Adele Music»
+    let ch = t.artist.trim();
+    for suf in ["VEVO", "Vevo", "vevo", " Official", " official", " Music", " music", " TV"] {
+        if let Some(base) = ch.strip_suffix(suf) {
+            push(base);
+        }
+    }
+    // «Виконавець - Пісня (Official Video)» у назві відео
+    for dash in [" - ", " – ", " — "] {
+        if let Some((head, _)) = t.title.split_once(dash) {
+            push(head);
+            crate::rufilter::split_artists(head).iter().for_each(|a| push(a));
+            break;
+        }
+    }
+    crate::rufilter::title_featured(&t.title).iter().for_each(|a| push(a));
+    out
+}
+
 /// Головний виконавець треку: «A feat. B» → A.
 pub fn main_artist(t: &Track) -> Option<String> {
     crate::rufilter::split_artists(&t.artist).into_iter().next().filter(|a| !a.trim().is_empty())
@@ -618,13 +648,10 @@ impl Jukebox {
     }
 
     /// Заборонений виконавець цього треку (з усіх, хто вказаний: «A feat. B» — і A, і B).
+    /// Для відео за посиланням виконавець — це часто канал, тож дивимось і на назву «Виконавець - Пісня»,
+    /// і на канал без «VEVO» / «Official».
     fn banned_artist(st: &St, t: &Track) -> Option<String> {
-        if t.artist.trim().is_empty() {
-            return None;
-        }
-        std::iter::once(t.artist.clone())
-            .chain(crate::rufilter::split_artists(&t.artist))
-            .find(|a| st.banned_ids.contains(&artist_key(a)))
+        artist_candidates(t).into_iter().find(|a| st.banned_ids.contains(&artist_key(a)))
     }
 
     /// Чому трек не можна грати через бан-лист (None — можна).
@@ -1598,6 +1625,22 @@ mod tests {
         assert_eq!(jb.banned_artist_chance(), 1.0);
         jb.cfg.write().unwrap().set("rules", "banned_artist_chance", json!(250));
         assert_eq!(jb.banned_artist_chance(), 100.0);
+    }
+
+
+    /// Посилання на YouTube: канал — не виконавець. Бан має діяти й за назвою «Виконавець - Пісня»,
+    /// і за каналом «ВиконавецьVEVO», і за співавтором у «(feat. …)».
+    #[tokio::test]
+    async fn artist_ban_covers_youtube_links() {
+        let (jb, _d) = setup(Arc::new(FakePlayer::new(100.0)), src(0));
+        jb.ban_artist("Adele");
+        jb.ban_artist("Хтось");
+        assert!(jb.is_banned(&t("a", "Adele - Hello (Official Music Video)", "Random Uploads")));
+        assert!(jb.is_banned(&t("b", "Hello", "AdeleVEVO")));
+        assert!(jb.is_banned(&t("c", "Пісня (feat. Хтось)", "Канал")));
+        assert!(jb.is_banned(&t("d", "Хтось & Інший – Пісня", "Лейбл")));
+        assert!(!jb.is_banned(&t("e", "Someone Like You - Cover", "Coverist")));
+        assert!(!jb.is_banned(&t("f", "Hello", "Lionel Richie")));
     }
 
     #[tokio::test]

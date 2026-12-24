@@ -1059,7 +1059,25 @@ impl MusicSource {
         self.self_update_ytdlp().await;
     }
 
+    /// Трек за посиланням YouTube. Канал відео часто не виконавець («ArtistVEVO», лейбл, перезалив),
+    /// тож виконавця беремо з YouTube Music, якщо він це відео знає: інакше бан виконавця обходили б посиланням.
     pub async fn by_id(&self, video_id: &str) -> Option<Track> {
+        let mut t = self.by_id_raw(video_id).await?;
+        // той самий запит, що й для «радіо»: першим у списку YouTube Music повертає саме це відео
+        match self.innertube("next", json!({"videoId": video_id, "playlistId": format!("RDAMVM{video_id}"), "isAudioOnly": true}), false).await {
+            Ok(v) => {
+                if let Some(m) = parse_radio(&v).into_iter().find(|x| x.video_id == video_id) {
+                    if !m.artist.is_empty() {
+                        t.artist = m.artist;
+                    }
+                }
+            }
+            Err(e) => tracing::info!("Виконавця для {video_id} з YouTube Music не отримано ({e}) — лишаю канал"),
+        }
+        Some(t)
+    }
+
+    async fn by_id_raw(&self, video_id: &str) -> Option<Track> {
         match self.innertube("player", json!({"videoId": video_id}), false).await {
             Ok(v) if v["videoDetails"]["videoId"].is_string() => {
                 let vd = &v["videoDetails"];
