@@ -800,6 +800,8 @@
       </div>
       <div class="gtitle">Заборонені треки й виконавці</div>
       <div class="card">
+        <div class="set"><label for="banned_artist_chance"><span class="lb">Шанс для забороненого виконавця, %</span><small>з таким шансом замовлення все ж пройде; російської музики й заборонених треків не стосується, 0 — ніколи</small></label>
+          <span class="num"><input type="number" id="banned_artist_chance" min="0" max="100" step="0.5" data-key="rules.banned_artist_chance" aria-label="Шанс у відсотках"></span></div>
         <div class="set col">
           <form class="inline" id="banArtistForm">
             <input class="tin" id="banArtistName" type="text" placeholder="Ім'я виконавця, якого не грати" autocomplete="off" aria-label="Ім'я виконавця">

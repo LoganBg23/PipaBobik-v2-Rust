@@ -594,7 +594,27 @@ impl Jukebox {
     }
 
     fn banned_in(st: &St, t: &Track) -> bool {
-        st.banned_ids.contains(&t.video_id) || st.banned_ids.contains(&song_key(t)) || Self::banned_artist(st, t).is_some()
+        Self::banned_song(st, t) || (!t.lucky && Self::banned_artist(st, t).is_some())
+    }
+
+    /// Заборонений сам трек (не через виконавця).
+    fn banned_song(st: &St, t: &Track) -> bool {
+        st.banned_ids.contains(&t.video_id) || st.banned_ids.contains(&song_key(t))
+    }
+
+    /// Виконавець, через якого (і лише через якого) трек заборонений: для шансу `rules.banned_artist_chance`.
+    /// None — виконавець не в бані або заборонений сам трек.
+    pub fn only_artist_banned(&self, t: &Track) -> Option<String> {
+        let st = self.lock_st();
+        if Self::banned_song(&st, t) {
+            return None;
+        }
+        Self::banned_artist(&st, t)
+    }
+
+    /// Шанс (у відсотках), з яким замовлення забороненого виконавця все ж потрапляє в чергу.
+    pub fn banned_artist_chance(&self) -> f64 {
+        self.cfg.read().unwrap().raw["rules"]["banned_artist_chance"].as_f64().unwrap_or(1.0).clamp(0.0, 100.0)
     }
 
     /// Заборонений виконавець цього треку (з усіх, хто вказаний: «A feat. B» — і A, і B).
@@ -610,7 +630,7 @@ impl Jukebox {
     /// Чому трек не можна грати через бан-лист (None — можна).
     pub fn banned_reason(&self, t: &Track) -> Option<String> {
         let st = self.lock_st();
-        if let Some(a) = Self::banned_artist(&st, t) {
+        if let Some(a) = Self::banned_artist(&st, t).filter(|_| !t.lucky) {
             return Some(format!("виконавець {a} заборонений на каналі 🚫"));
         }
         Self::banned_in(&st, t).then(|| format!("{} у бан-листі каналу 🚫", t.label()))
@@ -1551,6 +1571,33 @@ mod tests {
         source.fail.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(jb.now().map(|(_, t)| t.video_id), Some("c".to_string()));
+    }
+
+
+    /// Замовленню забороненого виконавця може випасти шанс: тоді бан виконавця для цього треку не діє,
+    /// і трек не викидається з черги перед відтворенням. Бан самого треку діє завжди.
+    #[tokio::test]
+    async fn lucky_track_passes_artist_ban_only() {
+        let player = Arc::new(FakePlayer::new(100.0));
+        let (jb, _d) = setup(player, src(0));
+        jb.ban_artist("Хтось");
+        let mut a = t("a", "Пісня", "Хтось");
+        assert_eq!(jb.only_artist_banned(&a).as_deref(), Some("Хтось"));
+        assert!(jb.check(&a, false, None).is_some());
+        a.lucky = true;
+        assert!(jb.check(&a, false, None).is_none());
+        assert!(!jb.is_banned(&a));
+        jb.add(a.clone(), "u", "u", false);
+        jb.activate();
+        tokio::spawn(jb.clone().run());
+        wait_now(&jb, "a").await;
+        // окремо заборонений трек шансу не має
+        let b = t("b", "Інша", "Хтось");
+        jb.ban_track(&b, "");
+        assert_eq!(jb.only_artist_banned(&b), None);
+        assert_eq!(jb.banned_artist_chance(), 1.0);
+        jb.cfg.write().unwrap().set("rules", "banned_artist_chance", json!(250));
+        assert_eq!(jb.banned_artist_chance(), 100.0);
     }
 
     #[tokio::test]

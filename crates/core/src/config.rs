@@ -19,7 +19,7 @@ pub fn defaults() -> Value {
         "player": {"mpv_path": "mpv", "volume": 60, "normalize": true, "audio_device": "", "show_window": true},
         "rules": {
             "max_duration": 420, "max_per_user": 2, "cooldown": 30, "max_queue": 30, "only_songs": true,
-            "block_explicit": false, "banned_words": [], "interrupt_fallback": true,
+            "block_explicit": false, "banned_words": [], "interrupt_fallback": true, "banned_artist_chance": 1.0,
             "block_russian": true, "russian_artists": []
         },
         "commands": {

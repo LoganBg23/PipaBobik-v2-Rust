@@ -23,6 +23,10 @@ pub struct Track {
     pub requested_by_id: String,
     pub source: String, // request | fallback
     pub added_at: f64,
+    /// Замовлення забороненого виконавця, якому випав шанс (`rules.banned_artist_chance`): бан виконавця
+    /// для цього треку не діє. Бан самого треку й фільтр російської музики діють як завжди.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lucky: bool,
 }
 
 impl Default for Track {
@@ -39,6 +43,7 @@ impl Default for Track {
             requested_by_id: String::new(),
             source: "request".into(),
             added_at: now_secs(),
+            lucky: false,
         }
     }
 }

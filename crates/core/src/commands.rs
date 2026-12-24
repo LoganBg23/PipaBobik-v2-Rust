@@ -321,9 +321,16 @@ impl Commands {
         }
         // Беремо лише найкращий збіг пошуку. Якщо його не можна додати (заборонений, задовгий, уже в черзі),
         // відмовляємо за його причиною, а не мовчки підсовуємо наступний результат (кавер, іншу версію) (M-24).
-        let Some(chosen) = candidates.into_iter().next() else {
+        let Some(mut chosen) = candidates.into_iter().next() else {
             return self.reply_msg(m, "not_found", vec![("запит", safe_echo(arg))]).await;
         };
+        // заборонений виконавець: з невеликим шансом трек усе ж проходить (російську музику це не стосується —
+        // її далі відсіює filter_reason, а бан самого треку діє завжди)
+        let lucky_artist = self.jb.only_artist_banned(&chosen).filter(|_| {
+            let chance = self.jb.banned_artist_chance();
+            chance > 0.0 && rand::random::<f64>() * 100.0 < chance
+        });
+        chosen.lucky = lucky_artist.is_some();
         if let Some(r) = self.jb.check(&chosen, false, Some(&lim)) {
             return self.reply(m, r).await;
         }
@@ -352,6 +359,10 @@ impl Commands {
         } else {
             "заграє, коли почнеться музика".to_string()
         };
+        if let Some(a) = lucky_artist {
+            let chance = self.jb.banned_artist_chance();
+            return self.reply(m, format!("🎲 Пощастило ({}%)! {a} заборонений на каналі, але цього разу проскочив: {label} — {when}", fmt_pct(chance))).await;
+        }
         self.reply_msg(m, "added", vec![("трек", label), ("тривалість", dur), ("місце", pos.to_string()), ("коли", when)]).await;
     }
 
@@ -807,4 +818,10 @@ mod helper_tests {
         assert!(!g.allow("інший:now", t0 + Duration::from_secs(1)));
         assert!(g.allow("інший:now", t0 + Duration::from_secs(11)));
     }
+}
+
+/// 1 → «1», 0.5 → «0,5».
+fn fmt_pct(p: f64) -> String {
+    let r = (p * 10.0).round() / 10.0;
+    if r.fract() == 0.0 { format!("{}", r as i64) } else { format!("{r:.1}").replace('.', ",") }
 }
